@@ -439,9 +439,9 @@ impl GeminiService {
         };
 
         let scope_trimmed = scope.trim();
-        let is_sync_heartbeat = (scope_trimmed.eq_ignore_ascii_case("Sync")
-            || scope_trimmed.eq_ignore_ascii_case("UsageSync"))
-            && !limit_hit;
+        let is_usage_sync = scope_trimmed.eq_ignore_ascii_case("UsageSync");
+        let is_sync_heartbeat =
+            (scope_trimmed.eq_ignore_ascii_case("Sync") || is_usage_sync) && !limit_hit;
 
         let prev_5h_state = self
             .state
