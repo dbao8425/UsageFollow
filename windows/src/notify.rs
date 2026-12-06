@@ -1,4 +1,4 @@
-//! Native Windows Toast Notifications for Usage Follow v2.7.0.
+//! Native Windows Toast Notifications for Usage Follow v2.7.1.
 //! Alerts when any AI provider (Claude, Antigravity, Gemini, ChatGPT) reaches >= 80%, >= 95%,
 //! or resets to 0% / new `resets_at` cycle.
 //! Deduplicates per `(provider, account_id, scope, resets_at, threshold)` in `sync_state`.

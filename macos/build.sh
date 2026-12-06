@@ -1,11 +1,14 @@
 #!/bin/zsh
-# Builds UsageFollow.app v2.7.0 (menu bar only, no Dock icon).
+# Builds UsageFollow.app v2.7.1 (menu bar only, no Dock icon).
 set -e
 cd "$(dirname "$0")"
 swift build -c release
 APP=UsageFollow.app
 rm -rf $APP; mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
 cp Resources/AppIcon.icns $APP/Contents/Resources/
+if [ -d Resources/ProviderIcons ]; then
+    cp -R Resources/ProviderIcons $APP/Contents/Resources/
+fi
 cp .build/release/UsageFollow $APP/Contents/MacOS/
 cat > $APP/Contents/Info.plist <<PL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -14,8 +17,8 @@ cat > $APP/Contents/Info.plist <<PL
 <key>CFBundleExecutable</key><string>UsageFollow</string>
 <key>CFBundleIdentifier</key><string>com.local.UsageFollow</string>
 <key>CFBundleName</key><string>Usage Follow</string>
-<key>CFBundleShortVersionString</key><string>2.7.0</string>
-<key>CFBundleVersion</key><string>2.7.0</string>
+<key>CFBundleShortVersionString</key><string>2.7.1</string>
+<key>CFBundleVersion</key><string>2.7.1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSUIElement</key><true/>

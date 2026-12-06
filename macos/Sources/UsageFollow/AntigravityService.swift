@@ -68,12 +68,16 @@ final class AntigravityService: ObservableObject {
     @Published var recentConversations: [AntigravityConversationSummary] = []
     @Published var savedAccounts: [AccountRecord] = []
     @Published var manualConfigured: Bool = false
+    @Published var hookInstalled: Bool = false
+    @Published var hookNotice: String?
     @Published var connectionMode: String?
     @Published var turnCount5h: Int = 0
     @Published var turnCount7d: Int = 0
 
     private let db: UsageDatabase
     private var lastModelPercents: [String: Double] = [:]
+    private var runtimeAddr: String?
+    private var runtimeToken: String?
     private var timer: Timer?
     private let tlsDelegate = LoopbackTLSDelegate()
     private lazy var loopbackSession: URLSession = {
@@ -93,6 +97,108 @@ final class AntigravityService: ObservableObject {
         self.savedAccounts = db.listAccounts(provider: "Antigravity")
         self.turnCount5h = db.countProviderEvents(provider: "Antigravity", hours: 5)
         self.turnCount7d = db.countProviderEvents(provider: "Antigravity", hours: 168)
+        self.hookInstalled = Self.checkHookInstalled()
+
+        let envAddr = ProcessInfo.processInfo.environment["ANTIGRAVITY_LS_ADDRESS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envTok = ProcessInfo.processInfo.environment["ANTIGRAVITY_CSRF_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let a = envAddr, !a.isEmpty, let t = envTok, !t.isEmpty {
+            self.runtimeAddr = a
+            self.runtimeToken = t
+        } else {
+            self.runtimeAddr = Keychain.get("agyRuntimeAddr")
+            self.runtimeToken = Keychain.get("agyRuntimeToken")
+        }
+    }
+
+    func setRuntimeEndpoint(address: String, csrfToken: String) {
+        let a = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = csrfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !t.isEmpty else { return }
+        runtimeAddr = a
+        runtimeToken = t
+        Keychain.set(a, for: "agyRuntimeAddr")
+        Keychain.set(t, for: "agyRuntimeToken")
+    }
+
+    private static func checkHookInstalled() -> Bool {
+        let hooksURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/config/hooks.json")
+        guard let raw = try? String(contentsOf: hooksURL, encoding: .utf8) else { return false }
+        return raw.contains("usage-follow-bridge")
+    }
+
+    /// Installs `~/.gemini/config/usage_follow_bridge.sh` and registers `usage-follow-bridge`
+    /// (`SessionStart` + `Stop`) in `~/.gemini/config/hooks.json` for Antigravity 2.0 on macOS.
+    func installAntigravityHook() {
+        let fm = FileManager.default
+        let configDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("config", isDirectory: true)
+        do {
+            try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+            let scriptURL = configDir.appendingPathComponent("usage_follow_bridge.sh")
+            let scriptBody = """
+            #!/bin/zsh
+            /usr/bin/python3 - <<'PY' 2>/dev/null || true
+            import json, os, sys, urllib.request
+
+            raw = sys.stdin.read().strip()
+            hook = {}
+            if raw:
+                try:
+                    hook = json.loads(raw)
+                except Exception:
+                    hook = {}
+
+            payload = {
+                "provider": "Antigravity",
+                "model": hook.get("modelName") or "Antigravity Auto",
+                "effort": "Auto",
+                "scope": hook.get("hookEventName") or "Stop",
+                "conversation_id": hook.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None,
+                "prompt_content": hook.get("lastUserInput") or None,
+                "surface": "Desktop App (Antigravity 2.0)",
+                "antigravity_ls_address": os.environ.get("ANTIGRAVITY_LS_ADDRESS") or None,
+                "antigravity_csrf_token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or None,
+            }
+            req = urllib.request.Request(
+                "http://127.0.0.1:47821/api/ingest",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=2).read()
+            except Exception:
+                pass
+            PY
+            echo "{}"
+            """
+            try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+            let hooksURL = configDir.appendingPathComponent("hooks.json")
+            var root: [String: Any] = [:]
+            if let existing = try? Data(contentsOf: hooksURL),
+               let obj = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+                root = obj
+            }
+            let cmd = "/bin/zsh \"\(scriptURL.path)\""
+            let hookItem: [String: Any] = ["type": "command", "command": cmd, "timeout": 5]
+            root["usage-follow-bridge"] = [
+                "SessionStart": [hookItem],
+                "Stop": [hookItem]
+            ]
+            let pretty = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            try pretty.write(to: hooksURL, options: .atomic)
+
+            hookInstalled = true
+            hookNotice = "Đã cài Hook Antigravity 2.0 (~/.gemini/config/hooks.json). Khởi động lại Antigravity để kích hoạt."
+            error = nil
+        } catch {
+            hookNotice = nil
+            self.error = "Không cài được Hook Antigravity 2.0: \(error.localizedDescription)"
+        }
     }
 
     var maxUsedPercent: Double? {
@@ -256,29 +362,39 @@ final class AntigravityService: ObservableObject {
 
         let manualPort = Keychain.get("agyPort")
         let manualToken = Keychain.get("agyToken")
+        let rtAddr = runtimeAddr ?? Keychain.get("agyRuntimeAddr")
+        let rtTok = runtimeToken ?? Keychain.get("agyRuntimeToken")
 
         let allAccounts = db.listAccounts(provider: "Antigravity")
         savedAccounts = allAccounts
-        let cloudAccounts: [(AccountRecord, String)] = allAccounts
+        // Include any enabled agy_cloud account that has either an access token OR a refresh token
+        let cloudAccounts: [(AccountRecord, String, String?)] = allAccounts
             .filter { $0.enabled && $0.id.hasPrefix("agy_cloud:") }
             .compactMap { acct in
-                guard let tok = Keychain.get("acct:\(acct.id):secret"), !tok.isEmpty else { return nil }
-                return (acct, tok)
+                let tok = Keychain.get("acct:\(acct.id):secret")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rt = Keychain.get("acct:\(acct.id):refresh")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if tok.isEmpty && (rt?.isEmpty ?? true) { return nil }
+                return (acct, tok, (rt?.isEmpty == false) ? rt : nil)
             }
 
         Task.detached { [weak self] in
             guard let self else { return }
 
-            let localRes = await self.fetchLocalStatus(manualPort: manualPort, manualToken: manualToken)
+            let localRes = await self.fetchLocalStatus(
+                manualPort: manualPort,
+                manualToken: manualToken,
+                runtimeAddr: rtAddr,
+                runtimeToken: rtTok
+            )
 
             var cloudResults: [(AccountRecord, AntigravityPlanInfo?, [AntigravityModelQuota], [AgyQuotaGroup], String?)] = []
             var cloudLastError: Error?
-            for (acct, initialTok) in cloudAccounts {
+            for (acct, initialTok, refreshTok) in cloudAccounts {
                 var tok = initialTok
                 let expiry = Int(Keychain.get("acct:\(acct.id):expiry") ?? "0") ?? 0
                 let now = Int(Date().timeIntervalSince1970)
                 if (tok.isEmpty || (expiry > 0 && expiry < now + 90)),
-                   let rt = Keychain.get("acct:\(acct.id):refresh"), !rt.isEmpty {
+                   let rt = refreshTok {
                     if case .success(let refreshed) = AgyOAuth.refreshAccessToken(rt) {
                         tok = refreshed.accessToken
                         Keychain.set(refreshed.accessToken, for: "acct:\(acct.id):secret")
@@ -288,16 +404,66 @@ final class AntigravityService: ObservableObject {
                         }
                     }
                 }
-                do {
-                    let (cPlan, cModels) = try await self.fetchCloudStatus(
-                        accessToken: tok,
-                        cachedEmail: acct.email,
-                        fallbackLabel: acct.label
-                    )
+                guard !tok.isEmpty else {
+                    cloudLastError = NSError(domain: "AntigravityCloud", code: 401, userInfo: [
+                        NSLocalizedDescriptionKey: "OAuth token hết hạn và không làm mới được. Hãy đăng nhập Google lại."
+                    ])
+                    continue
+                }
+
+                var didRetryRefresh = false
+                while true {
+                    var cPlan: AntigravityPlanInfo?
+                    var cModels: [AntigravityModelQuota] = []
+                    var statusErr: Error?
+                    do {
+                        let pair = try await self.fetchCloudStatus(
+                            accessToken: tok,
+                            cachedEmail: acct.email,
+                            fallbackLabel: acct.label
+                        )
+                        cPlan = pair.0
+                        cModels = pair.1
+                    } catch {
+                        statusErr = error
+                    }
+
+                    // Always run fetchQuotaGroups independently so Weekly/5h quota groups still populate
                     let (cGroups, cNote) = await self.fetchQuotaGroups(accessToken: tok)
-                    cloudResults.append((acct, cPlan, cModels, cGroups, cNote))
-                } catch {
-                    cloudLastError = error
+
+                    let is401 = (statusErr as NSError?)?.code == 401
+                        || (cGroups.isEmpty && (cNote?.contains("HTTP 401") == true))
+                    if is401 && !didRetryRefresh, let rt = refreshTok {
+                        didRetryRefresh = true
+                        if case .success(let refreshed) = AgyOAuth.refreshAccessToken(rt) {
+                            tok = refreshed.accessToken
+                            Keychain.set(refreshed.accessToken, for: "acct:\(acct.id):secret")
+                            Keychain.set(String(refreshed.expiresAt), for: "acct:\(acct.id):expiry")
+                            if let newRT = refreshed.refreshToken, !newRT.isEmpty {
+                                Keychain.set(newRT, for: "acct:\(acct.id):refresh")
+                            }
+                            continue
+                        }
+                    }
+
+                    if statusErr == nil || !cGroups.isEmpty {
+                        if cPlan == nil {
+                            var resolvedEmail = acct.email
+                            if resolvedEmail == nil {
+                                resolvedEmail = await Self.fetchGoogleUserinfoEmail(accessToken: tok)
+                            }
+                            cPlan = AntigravityPlanInfo(
+                                email: resolvedEmail,
+                                planName: "Cloud OAuth",
+                                availableCredits: nil,
+                                monthlyCredits: nil
+                            )
+                        }
+                        cloudResults.append((acct, cPlan, cModels, cGroups, cNote))
+                    } else if let err = statusErr {
+                        cloudLastError = err
+                    }
+                    break
                 }
             }
 
@@ -489,6 +655,7 @@ final class AntigravityService: ObservableObject {
     ) async throws -> (AntigravityPlanInfo?, [AntigravityModelQuota]) {
         let sess = await MainActor.run { self.cloudSession }
         let baseURLs = [
+            "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com",
             "https://daily-cloudcode-pa.sandbox.googleapis.com"
         ]
@@ -803,10 +970,34 @@ final class AntigravityService: ObservableObject {
         let mode: String
     }
 
-    private nonisolated func fetchLocalStatus(manualPort: String?, manualToken: String?) async -> Result<LocalStatusResult, Error> {
+    private nonisolated static func parsePort(from address: String) -> Int? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let p = Int(trimmed) { return p }
+        if let url = URL(string: trimmed.contains("://") ? trimmed : "http://\(trimmed)"), let p = url.port {
+            return p
+        }
+        if let lastColon = trimmed.lastIndex(of: ":"), let p = Int(trimmed[trimmed.index(after: lastColon)...]) {
+            return p
+        }
+        return nil
+    }
+
+    private nonisolated func fetchLocalStatus(
+        manualPort: String?,
+        manualToken: String?,
+        runtimeAddr: String?,
+        runtimeToken: String?
+    ) async -> Result<LocalStatusResult, Error> {
         if let portStr = manualPort, let port = Int(portStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            let token = manualToken, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let res = await tryEndpoint(port: port, token: token, mode: "Manual Port/Token") {
+                return .success(res)
+            }
+        }
+
+        if let addr = runtimeAddr, let port = Self.parsePort(from: addr),
+           let token = runtimeToken, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let res = await tryEndpoint(port: port, token: token, mode: "Antigravity 2.0 Hook") {
                 return .success(res)
             }
         }

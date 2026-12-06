@@ -108,8 +108,8 @@ struct SemVer: Comparable, Sendable {
 /// In-app Auto-Updater & Extension 0-Click updater via GitHub Releases (`dbao8425/UsageFollow`).
 @MainActor
 final class UpdaterService: ObservableObject {
-    static let currentVersion = "2.7.0"
-    static let currentExtensionVersion = "2.7.0"
+    static let currentVersion = "2.7.1"
+    static let currentExtensionVersion = "2.7.1"
     private static let repo = "dbao8425/UsageFollow"
 
     @Published var channel: UpdateChannel = .stable

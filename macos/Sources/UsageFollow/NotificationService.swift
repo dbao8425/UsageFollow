@@ -80,6 +80,18 @@ final class NotificationService: ObservableObject {
                     resetsAt: m.resetsAt
                 )
             }
+            for grp in agy.quotaGroups {
+                for w in grp.windows {
+                    evaluate(
+                        provider: "Antigravity",
+                        accountId: acctId,
+                        accountLabel: acctLabel,
+                        scope: "\(grp.name) · \(w.label)",
+                        percent: w.usedPercent,
+                        resetsAt: w.resetsAt
+                    )
+                }
+            }
         }
 
         // 3. Gemini

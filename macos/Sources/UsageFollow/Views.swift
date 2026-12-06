@@ -1364,6 +1364,20 @@ struct PopoverView: View {
                 TagBadge(text: "5h: \(agyService.turnCount5h) lượt", tint: .blue)
                 TagBadge(text: "7 ngày: \(agyService.turnCount7d) lượt", tint: .purple)
                 Spacer()
+                if !compact {
+                    Button(agyService.hookInstalled ? "Cập nhật Hook 2.0" : "Cài Hook Antigravity 2.0") {
+                        agyService.installAntigravityHook()
+                    }
+                    .font(.caption2)
+                    .nativeGlassButton(prominent: !agyService.hookInstalled)
+                    .controlSize(.mini)
+                }
+            }
+
+            if let hookNote = agyService.hookNotice, !hookNote.isEmpty, !compact {
+                Text(hookNote)
+                    .font(.caption2)
+                    .foregroundStyle(.green)
             }
 
             if let plan = agyService.plan,
@@ -1401,6 +1415,11 @@ struct PopoverView: View {
                     resetLabel: resetText(m.resetDate),
                     badge: compact ? nil : m.effort
                 )
+            }
+
+            if agyService.quotaGroups.isEmpty && agyService.models.isEmpty,
+               let note = agyService.quotaNote, !note.isEmpty {
+                Text(note).font(.caption2).foregroundStyle(.secondary)
             }
 
             if let e = agyService.error {

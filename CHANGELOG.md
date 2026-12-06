@@ -4,6 +4,23 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.1] - 2026-12-06
+
+### Added
+- **macOS Menu Bar Idle Stopwatch & Dark Capsule Pill Ticker**:
+  - Chế độ chờ gọn gàng chỉ hiển thị biểu tượng đồng hồ bấm giờ (`stopwatch`, tự thích ứng Light/Dark menu bar), bỏ văn bản thường trực trên thanh menu.
+  - Khi phát sinh mức tiêu thụ ở bất kỳ AI nào (**Claude**, **Antigravity**, **Gemini**, **ChatGPT**), hiển thị pill bo tròn tối kèm **logo chính thức** của từng AI theo 3 mốc (mỗi mốc 3.0 giây): `-X% (5h)` / `Reset! (5h)` → `còn Y% (5h)` → `còn Z% (1w)` rồi tự động quay về icon `stopwatch`.
+- **Antigravity 2.0 macOS 1-Click Hook**:
+  - Bổ sung nút **"Cài Hook Antigravity 2.0"** trong tab Antigravity (`~/.gemini/config/usage_follow_bridge.sh` + đăng ký `SessionStart`/`Stop` trong `~/.gemini/config/hooks.json`) và runtime endpoint bridge qua `IngestServer` (`antigravity_ls_address` / `antigravity_csrf_token`).
+
+### Fixed
+- **Antigravity Cloud OAuth & Quota Groups trên macOS**:
+  - Ưu tiên endpoint `https://daily-cloudcode-pa.googleapis.com` khớp với Antigravity 2.38.0, giữ lại tài khoản có `refresh` token ngay cả khi `access_token` trống và tự động làm mới token 1 lần khi gặp HTTP 401.
+  - Tách độc lập `fetchQuotaGroups` (`retrieveUserQuotaSummary`) để luôn lấy đủ hạn mức 5h / Weekly cho cả **Gemini Models** và **Claude and GPT models** ngay cả khi `loadCodeAssist`/`fetchAvailableModels` lỗi.
+  - Bổ sung theo dõi toàn bộ `quotaGroups` vào **Menu Bar Ticker** và **Native Notifications** (80% / 95% / Reset).
+
+---
+
 ## [2.7.0] - 2026-12-06
 
 ### Added

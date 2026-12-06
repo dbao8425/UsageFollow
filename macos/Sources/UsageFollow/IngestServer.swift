@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.0 on macOS.
+/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.1 on macOS.
 /// Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
 /// and runtime endpoint bridges from Antigravity 2.0 hooks.
 @MainActor
@@ -175,7 +175,7 @@ final class IngestServer: ObservableObject {
             Self.writeResponse(
                 fd: fd,
                 status: "200 OK",
-                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.0","extension_version":"2.7.0","platform":"macos"}"#
+                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.1","extension_version":"2.7.1","platform":"macos"}"#
             )
             return
         }
@@ -240,6 +240,10 @@ final class IngestServer: ObservableObject {
                 surface: p.surface
             )
         } else if provider.caseInsensitiveCompare("Antigravity") == .orderedSame {
+            if let addr = p.antigravity_ls_address?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty,
+               let tok = p.antigravity_csrf_token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+                agyService?.setRuntimeEndpoint(address: addr, csrfToken: tok)
+            }
             if let db {
                 db.recordEvent(
                     NewUsageEvent(
