@@ -1,0 +1,533 @@
+//! ChatGPT usage via OpenAI (Codex) OAuth sign-in.
+//! The user signs in with their own ChatGPT account in the browser (PKCE, loopback),
+//! tokens are kept DPAPI-encrypted via `storage`, and the 5h / weekly windows are read from
+//! the ChatGPT backend usage endpoint.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use chrono::{DateTime, Local};
+use sha2::{Digest, Sha256};
+
+use crate::storage;
+
+const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const ISSUER: &str = "https://auth.openai.com";
+const SCOPE: &str = "openid profile email offline_access";
+const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const K_ACCESS: &str = "chatgpt:access";
+const K_REFRESH: &str = "chatgpt:refresh";
+const K_EXPIRY: &str = "chatgpt:expiry";
+const K_ACCOUNT: &str = "chatgpt:account_id";
+const K_EMAIL: &str = "chatgpt:email";
+
+#[derive(Debug, Clone)]
+pub struct ChatGptWindow {
+    pub label: String,
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    pub reset_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatGptState {
+    pub signed_in: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub windows: Vec<ChatGptWindow>,
+    pub last_updated: Option<DateTime<Local>>,
+}
+
+#[derive(Clone)]
+pub struct ChatGptService {
+    pub state: Arc<Mutex<ChatGptState>>,
+    refresh_lock: Arc<Mutex<()>>,
+    on_update: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| pct_decode(v))
+    })
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    // Seed from high-resolution time + address entropy, expanded with SHA-256.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stack_addr = &nanos as *const _ as usize;
+    let mut out = Vec::new();
+    let mut counter: u32 = 0;
+    while out.len() < n {
+        let mut h = Sha256::new();
+        h.update(nanos.to_le_bytes());
+        h.update(stack_addr.to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        h.update(counter.to_le_bytes());
+        out.extend_from_slice(&h.finalize());
+        counter += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn account_id_from(tokens: &[&str]) -> Option<String> {
+    for t in tokens {
+        if let Some(c) = jwt_claims(t) {
+            if let Some(id) = c
+                .get("https://api.openai.com/auth")
+                .and_then(|a| a.get("chatgpt_account_id"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn email_from(tokens: &[&str]) -> Option<String> {
+    for t in tokens {
+        if let Some(c) = jwt_claims(t) {
+            let e = c
+                .get("email")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    c.get("https://api.openai.com/profile")
+                        .and_then(|p| p.get("email"))
+                        .and_then(|v| v.as_str())
+                });
+            if let Some(e) = e {
+                if e.contains('@') {
+                    return Some(e.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn store_tokens(json: &serde_json::Value) -> Result<(), String> {
+    let access = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "OpenAI không trả về access_token.".to_string())?;
+    let id_token = json.get("id_token").and_then(|v| v.as_str()).unwrap_or("");
+    let expires_in = json.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(3600);
+
+    storage::set_secret(K_ACCESS, access);
+    storage::set_secret(K_EXPIRY, &(now_secs() + expires_in).to_string());
+    if let Some(rt) = json.get("refresh_token").and_then(|v| v.as_str()) {
+        storage::set_secret(K_REFRESH, rt);
+    }
+    if let Some(acc) = account_id_from(&[id_token, access]) {
+        storage::set_secret(K_ACCOUNT, &acc);
+    }
+    if let Some(em) = email_from(&[id_token, access]) {
+        storage::set_secret(K_EMAIL, &em);
+    }
+    Ok(())
+}
+
+fn http_err(prefix: &str, e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, r) => {
+            let body = r.into_string().unwrap_or_default();
+            let short: String = body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect();
+            format!("{prefix} (HTTP {code}): {short}")
+        }
+        other => format!("{prefix}: {other}"),
+    }
+}
+
+fn refresh_tokens() -> Result<(), String> {
+    let rt = storage::get_secret(K_REFRESH)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Chưa đăng nhập ChatGPT.".to_string())?;
+    let resp = ureq::post(&format!("{ISSUER}/oauth/token"))
+        .timeout(Duration::from_secs(15))
+        .send_json(serde_json::json!({
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": rt,
+        }))
+        .map_err(|e| http_err("Không làm mới được phiên ChatGPT, hãy đăng nhập lại", e))?;
+    let json = resp
+        .into_json::<serde_json::Value>()
+        .map_err(|e| format!("Lỗi đọc phản hồi token: {e}"))?;
+    store_tokens(&json)
+}
+
+fn valid_access_token() -> Result<String, String> {
+    let expiry: u64 = storage::get_secret(K_EXPIRY)
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let token = storage::get_secret(K_ACCESS).filter(|s| !s.trim().is_empty());
+    if token.is_none() || expiry < now_secs() + 90 {
+        refresh_tokens()?;
+    }
+    storage::get_secret(K_ACCESS)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Chưa đăng nhập ChatGPT.".to_string())
+}
+
+fn open_browser(url: &str) {
+    let _ = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+fn respond(stream: &mut TcpStream, ok: bool) {
+    let msg = if ok {
+        "<h2>Usage Follow: Dang nhap ChatGPT thanh cong.</h2><p>Ban co the dong tab nay.</p>"
+    } else {
+        "<h2>Usage Follow: Dang nhap that bai.</h2>"
+    };
+    let body = format!("<html><body style=\"font-family:system-ui;padding:40px\">{msg}</body></html>");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+/// Browser sign-in (PKCE). Blocks up to 3 minutes waiting for the loopback callback.
+fn login_via_browser() -> Result<(), String> {
+    let (listener, port) = [1455u16, 1457u16]
+        .iter()
+        .find_map(|p| TcpListener::bind(("127.0.0.1", *p)).ok().map(|l| (l, *p)))
+        .ok_or_else(|| {
+            "Cổng 1455/1457 đang bận (có thể Codex CLI đang đăng nhập). Hãy đóng nó rồi thử lại.".to_string()
+        })?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
+    let verifier = b64url(&random_bytes(64));
+    let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
+    let state = b64url(&random_bytes(32));
+
+    let url = format!(
+        "{ISSUER}/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state={}&originator=codex_cli_rs",
+        pct_encode(CLIENT_ID),
+        pct_encode(&redirect_uri),
+        pct_encode(SCOPE),
+        pct_encode(&challenge),
+        pct_encode(&state)
+    );
+    open_browser(&url);
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if Instant::now() > deadline {
+            return Err("Hết thời gian chờ đăng nhập ChatGPT (3 phút).".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                if !target.starts_with("/auth/callback") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                if let Some(err) = query_param(query, "error") {
+                    respond(&mut stream, false);
+                    return Err(format!("OpenAI từ chối đăng nhập: {err}"));
+                }
+                if query_param(query, "state").unwrap_or_default() != state {
+                    respond(&mut stream, false);
+                    return Err("State OAuth không khớp.".to_string());
+                }
+                let Some(code) = query_param(query, "code") else {
+                    respond(&mut stream, false);
+                    return Err("Callback OAuth thiếu mã xác thực.".to_string());
+                };
+
+                let res = ureq::post(&format!("{ISSUER}/oauth/token"))
+                    .timeout(Duration::from_secs(20))
+                    .send_form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("redirect_uri", redirect_uri.as_str()),
+                        ("client_id", CLIENT_ID),
+                        ("code_verifier", verifier.as_str()),
+                    ]);
+                let result = match res {
+                    Ok(r) => r
+                        .into_json::<serde_json::Value>()
+                        .map_err(|e| format!("Lỗi đọc phản hồi token: {e}"))
+                        .and_then(|j| store_tokens(&j)),
+                    Err(e) => Err(http_err("OpenAI từ chối đổi mã", e)),
+                };
+                respond(&mut stream, result.is_ok());
+                return result;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => return Err(format!("Lỗi callback OAuth: {e}")),
+        }
+    }
+}
+
+fn window_label(secs: i64) -> String {
+    match secs {
+        s if (17_000..=19_000).contains(&s) => "5h limit".to_string(),
+        s if (600_000..=610_000).contains(&s) => "Weekly limit".to_string(),
+        s if s > 0 && s % 3600 == 0 => format!("{}h limit", s / 3600),
+        _ => "Limit".to_string(),
+    }
+}
+
+fn reset_text(secs: i64) -> String {
+    if secs <= 0 {
+        return "Đã reset".to_string();
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    if h >= 24 {
+        format!("Reset sau {} ngày {} giờ", h / 24, h % 24)
+    } else if h > 0 {
+        format!("Reset sau {h} giờ {m} phút")
+    } else {
+        format!("Reset sau {m} phút")
+    }
+}
+
+fn parse_window(v: &serde_json::Value) -> Option<ChatGptWindow> {
+    let used = v.get("used_percent").and_then(|x| x.as_f64())?;
+    let window_secs = v.get("limit_window_seconds").and_then(|x| x.as_i64()).unwrap_or(0);
+    let reset_after = v.get("reset_after_seconds").and_then(|x| x.as_i64()).or_else(|| {
+        v.get("reset_at")
+            .and_then(|x| x.as_i64())
+            .map(|at| at - now_secs() as i64)
+    });
+    let used = used.clamp(0.0, 100.0);
+    Some(ChatGptWindow {
+        label: window_label(window_secs),
+        used_percent: used,
+        remaining_percent: 100.0 - used,
+        reset_text: reset_after.map(reset_text).unwrap_or_default(),
+    })
+}
+
+fn fetch_usage() -> Result<(Option<String>, Vec<ChatGptWindow>), String> {
+    let token = valid_access_token()?;
+    let mut req = ureq::get(USAGE_URL)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .set("User-Agent", "codex_cli_rs")
+        .timeout(Duration::from_secs(15));
+    if let Some(acc) = storage::get_secret(K_ACCOUNT).filter(|s| !s.is_empty()) {
+        req = req.set("ChatGPT-Account-Id", &acc);
+    }
+    let json = match req.call() {
+        Ok(r) => r
+            .into_json::<serde_json::Value>()
+            .map_err(|e| format!("Lỗi đọc JSON usage ChatGPT: {e}"))?,
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+            return Err("ChatGPT từ chối token (401/403). Hãy bấm đăng nhập lại.".to_string())
+        }
+        Err(e) => return Err(http_err("Lỗi gọi usage ChatGPT", e)),
+    };
+
+    let plan = json
+        .get("plan_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut windows = Vec::new();
+    if let Some(rl) = json.get("rate_limit") {
+        for key in ["primary_window", "secondary_window"] {
+            if let Some(w) = rl.get(key).and_then(parse_window) {
+                windows.push(w);
+            }
+        }
+    }
+    if windows.is_empty() {
+        let raw: String = json.to_string().chars().take(250).collect();
+        return Err(format!("Usage ChatGPT không có cửa sổ giới hạn nhận diện được: {raw}"));
+    }
+    windows.sort_by_key(|w| if w.label.starts_with("Weekly") { 0 } else { 1 });
+    Ok((plan, windows))
+}
+
+impl ChatGptService {
+    pub fn new() -> Self {
+        let signed_in = storage::get_secret(K_REFRESH).is_some();
+        Self {
+            state: Arc::new(Mutex::new(ChatGptState {
+                signed_in,
+                loading: false,
+                error: None,
+                email: storage::get_secret(K_EMAIL),
+                plan: None,
+                windows: Vec::new(),
+                last_updated: None,
+            })),
+            refresh_lock: Arc::new(Mutex::new(())),
+            on_update: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn list_state(&self) -> ChatGptState {
+        self.state.lock().map(|s| s.clone()).unwrap()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_on_update<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.on_update.lock() {
+            *g = Some(Box::new(cb));
+        }
+    }
+
+    pub fn login(&self) -> Result<(), String> {
+        login_via_browser()?;
+        if let Ok(mut st) = self.state.lock() {
+            st.signed_in = true;
+            st.error = None;
+            st.email = storage::get_secret(K_EMAIL);
+        }
+        Ok(())
+    }
+
+    pub fn logout(&self) {
+        for k in [K_ACCESS, K_REFRESH, K_EXPIRY, K_ACCOUNT, K_EMAIL] {
+            storage::delete_secret(k);
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.signed_in = false;
+            st.windows.clear();
+            st.plan = None;
+            st.email = None;
+            st.error = None;
+        }
+    }
+
+    pub fn refresh_blocking(&self) {
+        let Ok(_guard) = self.refresh_lock.lock() else {
+            return;
+        };
+        if storage::get_secret(K_REFRESH).is_none() && storage::get_secret(K_ACCESS).is_none() {
+            if let Ok(mut st) = self.state.lock() {
+                st.signed_in = false;
+                st.loading = false;
+            }
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.loading = true;
+        }
+        let res = fetch_usage();
+        if let Ok(mut st) = self.state.lock() {
+            st.loading = false;
+            st.signed_in = true;
+            st.email = storage::get_secret(K_EMAIL).or(st.email.clone());
+            match res {
+                Ok((plan, windows)) => {
+                    st.plan = plan;
+                    st.windows = windows;
+                    st.error = None;
+                    st.last_updated = Some(Local::now());
+                }
+                Err(e) => st.error = Some(e),
+            }
+        }
+    }
+}

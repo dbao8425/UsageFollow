@@ -1,0 +1,23 @@
+name: Build macOS app
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build UsageFollow.app
+        working-directory: macos
+        run: |
+          sed -i '' 's/\r$//' build.sh
+          chmod +x build.sh
+          ./build.sh
+      - name: Zip app
+        working-directory: macos
+        run: ditto -c -k --sequesterRsrc --keepParent UsageFollow.app UsageFollow-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageFollow-macOS
+          path: macos/UsageFollow-macOS.zip

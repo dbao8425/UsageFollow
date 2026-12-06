@@ -1,0 +1,247 @@
+name: Release Usage Follow
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.7.0 or v2.7.0-beta). Defaults to ref name.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build UsageFollow.app
+        working-directory: macos
+        run: |
+          sed -i '' 's/\r$//' build.sh
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Zip macOS app bundle
+        working-directory: macos
+        run: ditto -c -k --sequesterRsrc --keepParent UsageFollow.app UsageFollow-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageFollow-macOS
+          path: macos/UsageFollow-macOS.zip
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build UsageFollow.exe
+        working-directory: windows
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Stage Windows portable binary and extension
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path windows/dist/extension | Out-Null
+          Copy-Item -Force windows/target/release/UsageFollow.exe windows/dist/UsageFollow.exe
+          Copy-Item -Recurse -Force extension/* windows/dist/extension/
+
+      - name: Compile Inno Setup installer
+        working-directory: windows
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG -and $env:INPUT_TAG.Trim() -ne "") { $env:INPUT_TAG.Trim() } else { $env:REF_NAME }
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $iscc = $candidate
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $candidate
+            }
+          }
+          & $iscc "/FUsageFollow_Setup_$tag" "setup.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageFollow-Windows
+          path: |
+            windows/dist/UsageFollow.exe
+            windows/dist/UsageFollow_Setup_*.exe
+          if-no-files-found: error
+
+  build-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package browser extension
+        run: |
+          cd extension
+          zip -r ../UsageFollow-Extension.zip .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageFollow-Extension
+          path: UsageFollow-Extension.zip
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [build-macos, build-windows, build-extension]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve release metadata, checksums, and update-manifest.json
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${TAG#v}"
+          if [[ "$TAG" == *"-beta"* ]]; then
+            CHANNEL="beta"
+            PRERELEASE="true"
+          else
+            CHANNEL="stable"
+            PRERELEASE="false"
+          fi
+
+          SETUP_FILE="UsageFollow_Setup_${TAG}.exe"
+          MACOS_FILE="UsageFollow-macOS.zip"
+          WIN_PORTABLE_FILE="UsageFollow.exe"
+          EXT_FILE="UsageFollow-Extension.zip"
+
+          for f in "$MACOS_FILE" "$SETUP_FILE" "$WIN_PORTABLE_FILE" "$EXT_FILE"; do
+            if [[ ! -f "release-assets/$f" ]]; then
+              echo "::error::Missing expected release artifact: release-assets/$f"
+              ls -la release-assets
+              exit 1
+            fi
+          done
+
+          (
+            cd release-assets
+            sha256sum "$MACOS_FILE" "$SETUP_FILE" "$WIN_PORTABLE_FILE" "$EXT_FILE" > checksums.sha256
+          )
+
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            NOTES="$(git log --pretty=format:'- %s' "${PREV_TAG}..HEAD" | head -n 30)"
+          else
+            NOTES="$(git log --pretty=format:'- %s' -n 15)"
+          fi
+          export TAG VERSION CHANNEL PRERELEASE REPO SETUP_FILE MACOS_FILE WIN_PORTABLE_FILE EXT_FILE NOTES
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+
+          assets_dir = "release-assets"
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          notes = os.environ.get("NOTES", "").strip() or f"Release {tag}"
+
+          with open("extension/manifest.json", "r", encoding="utf-8") as fh:
+              ext_manifest = json.load(fh)
+          ext_version = str(ext_manifest.get("version", version)).strip()
+
+          def sha256_file(filename: str) -> str:
+              h = hashlib.sha256()
+              with open(os.path.join(assets_dir, filename), "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def asset_url(filename: str) -> str:
+              return f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+
+          macos_file = os.environ["MACOS_FILE"]
+          setup_file = os.environ["SETUP_FILE"]
+          portable_file = os.environ["WIN_PORTABLE_FILE"]
+          ext_file = os.environ["EXT_FILE"]
+
+          manifest = {
+              "version": version,
+              "channel": channel,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "macos": {
+                  "url": asset_url(macos_file),
+                  "sha256": sha256_file(macos_file),
+              },
+              "windows_setup": {
+                  "url": asset_url(setup_file),
+                  "sha256": sha256_file(setup_file),
+              },
+              "windows_portable": {
+                  "url": asset_url(portable_file),
+                  "sha256": sha256_file(portable_file),
+              },
+              "extension": {
+                  "version": ext_version,
+                  "url": asset_url(ext_file),
+                  "sha256": sha256_file(ext_file),
+              },
+          }
+
+          out_path = os.path.join(assets_dir, "update-manifest.json")
+          with open(out_path, "w", encoding="utf-8") as out:
+              json.dump(manifest, out, ensure_ascii=False, indent=2)
+              out.write("\n")
+
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "channel=$CHANNEL"
+            echo "prerelease=$PRERELEASE"
+            echo "setup_file=$SETUP_FILE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Usage Follow ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-assets/UsageFollow-macOS.zip
+            release-assets/${{ steps.meta.outputs.setup_file }}
+            release-assets/UsageFollow.exe
+            release-assets/UsageFollow-Extension.zip
+            release-assets/checksums.sha256
+            release-assets/update-manifest.json

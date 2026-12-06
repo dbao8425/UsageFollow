@@ -1,0 +1,97 @@
+# Changelog
+
+All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documented in this file.
+
+---
+
+## [2.7.0] - 2026-12-06
+
+### Added
+- **Cross-Device Cloud Sync via Google Drive (`My Drive/UsageFollow/`)**:
+  - Đồng bộ 2 chiều lịch sử sử dụng (`usage_events`) giữa **macOS** và **Windows** bằng nhật ký delta append-only (`events_<device_id>_<YYYY-MM>.jsonl`) chống trùng lặp qua `event_uid` (SHA-256 / UUIDv4) — tuyệt đối không đồng bộ file SQLite nhị phân hay token/sessionKey.
+  - Đăng nhập Google OAuth loopback (PKCE `S256`, scope `drive.file` + `userinfo.email`, lưu Client ID/Secret & token cục bộ trong macOS Keychain / Windows DPAPI).
+  - Push tức thì theo sự kiện (~2s debounce) và Pull siêu nhẹ qua Google Drive `changes.list` + HTTP `Range: bytes=<offset>-`, hiển thị danh sách thiết bị đang liên thông (`devices.json`), tự nén tháng cũ sang `.jsonl.gz`, tuỳ chọn `sync_prompts` và lưu trữ (`90 ngày / 1 năm / Tất cả`).
+  - Tab **Lịch sử** hiển thị badge thiết bị (`macOS` / `Windows`) kèm bộ lọc nhanh **Tất cả máy** / **Chỉ máy này**, sắp xếp chuẩn đa thiết bị `ORDER BY timestamp DESC, id DESC`.
+- **0-Click In-App Auto-Updater (App + Browser Extension)**:
+  - Tự động kiểm tra bản mới qua GitHub Releases (`dbao8425/UsageFollow`, `update-manifest.json`), hỗ trợ chọn kênh **Stable** / **Beta**, so sánh SemVer chuẩn và bắt buộc xác thực **SHA-256** trước khi cài.
+  - **macOS**: tự tải `UsageFollow-macOS.zip`, kiểm tra chữ ký `codesign`, thay thế `UsageFollow.app` có rollback `.bak` và tự khởi động lại.
+  - **Windows**: hỗ trợ cả bản Installer (`UsageFollow_Setup_vX.Y.Z.exe` chạy im lặng `/VERYSILENT`) và bản Portable (`UsageFollow.exe` swap tự động).
+  - **Browser Extension 0-Click Auto-Reload (`extension/` v2.7.0)**: app tự giải nén `UsageFollow-Extension.zip` vào thư mục cố định (`~/Library/Application Support/UsageFollow/extension/` trên macOS, `%LOCALAPPDATA%\UsageFollow\extension\` trên Windows); `background.js` kiểm tra `extension_version` qua `/api/health` và tự gọi `chrome.runtime.reload()` có chống vòng lặp + banner fallback mở `chrome://extensions`.
+- **Native System Notifications (80% / 95% / Reset)**:
+  - Bắn thông báo hệ điều hành (`UNUserNotificationCenter` trên macOS / Windows Toast Notification trên Windows) khi bất kỳ AI nào (**Claude, Antigravity, Gemini, ChatGPT**) chạm ngưỡng **≥ 80%**, **≥ 95%**, hoặc **vừa Reset**, chống spam theo chu kỳ trong `sync_state` và bật/tắt trong Cài đặt.
+- **4 AI Providers & Reliability Upgrades**:
+  - Bổ sung theo dõi **ChatGPT** song song với **Claude**, **Antigravity**, và **Gemini**.
+  - Chuẩn hoá **Claude** trên macOS (nhận diện model/prompt từ cả Claude Web & Claude Code CLI JSONL và web ingest qua `UsageService.ingestWebUsage`) và **Antigravity Cloud OAuth** (`retrieveUserQuotaSummary` + sandbox fallback).
+  - Sửa lỗi tự động quét ngầm `/usage` của Extension (không còn bị heartbeat đóng sớm tab ẩn, hỗ trợ đa tài khoản `/u/N/usage`).
+- **GitHub Actions Release Pipeline (`.github/workflows/release.yml`)**: Tự động build song song macOS, Windows (Portable + Inno Setup Installer) và Extension, tạo `checksums.sha256` + `update-manifest.json` và phát hành GitHub Release khi đẩy tag `v*`.
+
+---
+
+## [2.6.0] - 2026-12-05
+
+### Added
+- **Dashboard `Tổng quan` Redesign (Windows WinUI 3 & macOS Apple Liquid Glass)**:
+  - Hàng **3 KPI Tiles** hiển thị song song trạng thái của **Claude**, **Antigravity** và **Gemini** với độ chính xác 2 chữ số thập phân (`XX.XX%`, lượt `5h / 7d`).
+  - Thẻ **Phiên 5 giờ & 7 ngày** thống nhất cho cả 3 AI kèm thanh tiến trình và bộ đếm thời gian reset.
+  - Thẻ phân tích **SQLite 7 ngày gần nhất**: `top_models_recent` (Top 5 model) và `surface_breakdown_recent` (Desktop App / Web Browser / IDE), kèm danh sách 5 hoạt động gần nhất và nút chuyển nhanh sang tab Lịch sử.
+- **Antigravity Cloud Mode (Dual-Fetch)**:
+  - Kết nối đa tài khoản Antigravity bằng Google OAuth Bearer Token qua `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` và `fetchAvailableModels` (hỗ trợ import 1-Click từ `gcloud auth print-access-token` hoặc dán Bearer Token thủ công, lưu bảo mật trong DPAPI/Keychain).
+  - Bổ sung bộ đếm lượt sử dụng `turn_count_5h` và `turn_count_7d` từ SQLite.
+- **Upgraded Gemini Usage Monitor Extension (`extension/` v2.6.0)**:
+  - Tính toán cửa sổ trượt **5 giờ & 7 ngày** theo từng tài khoản Google One trong `chrome.storage.local` với preset gói (`AI Pro`, `AI Ultra`, `Free`).
+  - **Draggable Floating Mini-Overlay** trên `https://gemini.google.com/*` (bật/tắt được, lưu vị trí kéo-thả, tự thích ứng Light/Dark theme, hiển thị thanh tiến trình 5h/7d 2 chữ số thập phân + đếm ngược reset).
+  - Đồng bộ tức thì khi gửi prompt và heartbeat mỗi 30 giây (`scope: "Sync"`) về `127.0.0.1:47821/api/ingest` mà không tạo bản ghi trùng trong SQLite.
+- **Release Snapshot `releases/v2.6.0/`**: Đóng gói bản phát hành v2.6.0 cho `windows/`, `macos/`, và `extension/`.
+
+---
+
+## [2.5.1] - 2026-12-05
+
+### Added
+- **Gemini Web Chrome/Edge Companion Bridge (`extension/`)**:
+  - Extension Manifest V3 tự động theo dõi lượt sử dụng Google One / Gemini Web trên `https://gemini.google.com/*` (nhận diện tài khoản, model, effort, tiêu đề hội thoại, prompt và cảnh báo giới hạn) và đồng bộ trực tiếp về Local HTTP Ingest Server (`127.0.0.1:47821`).
+  - Cài đặt 2 bước qua **Load unpacked** (có nút mở nhanh thư mục `extension/` trong tab Gemini), loại bỏ hoàn toàn việc ghi nhận thủ công (zero manual logging).
+  - Bổ sung bộ đếm `prompt_count_5h`, `prompt_count_24h`, `last_model`, `last_effort`, `limit_warning` trên từng tài khoản Gemini và tự động làm mới snapshot UI mỗi 5 giây.
+- **Antigravity 2.0 Desktop Support**:
+  - Hỗ trợ dual CSRF headers và fallback endpoint `ConversationService/ListConversations` khi kết nối Antigravity 2.0 Desktop, hiển thị `connection_mode` và danh sách `recent_conversations`.
+  - Bổ sung nút cài đặt **1-click hook** (`usage_follow_bridge.ps1` tại `~/.gemini/antigravity/`) để tự động chuyển tiếp endpoint & CSRF token về `127.0.0.1:47821`.
+
+### Removed
+- Loại bỏ form ghi nhận Gemini thủ công khỏi Windows UI để chuyển sang đồng bộ tự động qua Companion Bridge.
+
+---
+
+## [2.5.0] - 2026-12-05
+
+### Added
+- **Multi-Account Support**: Quản lý nhiều tài khoản cho cả **Claude**, **Antigravity** và **Gemini** với nhãn tùy chỉnh, trạng thái bật/tắt và xoá tài khoản.
+- **Separate Gemini Pool**: Bổ sung tab **Gemini** tách biệt hoàn toàn pool hạn mức với Antigravity, hỗ trợ lưu tài khoản, kiểm tra model qua Gemini API và ghi nhận phiên thủ công.
+- **SQLite History Database**:
+  - Windows (`rusqlite` bundled) và macOS (`SQLite3`) dùng chung lược đồ `accounts` và `usage_events`.
+  - Ghi nhận đầy đủ `model` (kèm version), `effort`, `scope`, `conversation_id`, `conversation_title`, `prompt_content`, `surface`, `old_percent`, `new_percent`, `delta_percent`, `remaining_percent`, `resets_at`.
+  - Hỗ trợ xuất file CSV (`usage_export_*.csv`) và mở nhanh thư mục database.
+- **Event-Driven Surface Detection**: Tự động nhận diện ứng dụng đang tương tác (Claude Desktop, Antigravity IDE, Trình duyệt, Terminal...) khi ghi nhận sự kiện sử dụng mà không polling nền tốn tài nguyên.
+- **2-Decimal Precision**: Hiển thị và làm tròn tất cả chỉ số phần trăm với **2 chữ số thập phân** (`0.00%`, `+0.00%`) trên cả Windows và macOS.
+- **macOS Native Apple Liquid Glass**: Nâng cấp giao diện SwiftUI với `GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`, `.buttonStyle(.glass)` / `.glassProminent` cho macOS 26+ (kèm fallback `.regularMaterial`).
+
+### Changed
+- Nâng cấp bố cục giao diện 5 tab: `Tổng quan`, `Claude`, `Antigravity`, `Gemini`, `Lịch sử`.
+- Tự động di chuyển (migrate) cấu hình legacy (DPAPI/Keychain `sessionKey`) sang cấu trúc multi-account + SQLite.
+- Đồng bộ bản dựng và bộ cài đặt vào `releases/v2.5.0/windows/` và `releases/v2.5.0/macos/`.
+
+---
+
+## [2.0.0] - 2026-12-05
+
+### Changed
+- **Rebrand to Usage Follow**: Đổi tên từ *ClaudeUsage* sang **Usage Follow**.
+- **Windows Native WinUI 3**: Viết lại ứng dụng Windows bằng **Rust + `windows-reactor` (WinUI 3 + Mica)**, loại bỏ hoàn toàn WebView2 và `WebView2Loader.dll`.
+- **Antigravity Integration**: Bổ sung theo dõi hạn mức **Antigravity** (Prompt Credits và quota từng model qua `language_server` cục bộ hoặc Port + CSRF Token thủ công) trên cả Windows và macOS.
+
+---
+
+## [1.0.0] - 2026-11-18
+
+### Added
+- Phát hành **ClaudeUsage v1.0.0** cho Windows (`ClaudeUsage.exe`, `ClaudeUsage_Setup_v1.0.0.exe`) và macOS (`ClaudeUsage.app`).
+- Hỗ trợ đồng bộ `sessionKey` từ Claude Desktop / Trình duyệt và theo dõi hạn mức phiên 5 giờ, hàng tuần, Opus, Sonnet.

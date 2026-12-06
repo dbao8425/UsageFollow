@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 12px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 12.5px;
+      color: #1f2937;
+      background: #f3f4f6;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #059669;
+    }
+    .badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #047857;
+      background: #d1fae5;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #9ca3af;
+      flex-shrink: 0;
+    }
+    .dot.ok { background: #16a34a; }
+    .dot.err { background: #dc2626; }
+    .status-ok { color: #16a34a; }
+    .status-err { color: #dc2626; }
+    .muted {
+      color: #6b7280;
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+    .row { margin-top: 5px; }
+    .acct-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid #f3f4f6;
+    }
+    .acct-select {
+      flex: 1;
+      min-width: 0;
+      font-size: 11.5px;
+      padding: 4px 6px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      background: #f9fafb;
+      color: #111827;
+    }
+    .metric { margin-bottom: 10px; }
+    .metric:last-child { margin-bottom: 0; }
+    .metric-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .metric-label {
+      font-weight: 600;
+      font-size: 12px;
+      color: #111827;
+    }
+    .metric-val {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+    }
+    .metric-count {
+      font-weight: 500;
+      color: #6b7280;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .bar-bg {
+      height: 7px;
+      background: #e5e7eb;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .lvl-green { background: #16a34a; }
+    .lvl-amber { background: #d97706; }
+    .lvl-red { background: #dc2626; }
+    .text-green { color: #16a34a; }
+    .text-amber { color: #d97706; }
+    .text-red { color: #dc2626; }
+    .metric-sub {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 3px;
+      font-size: 11px;
+      color: #6b7280;
+      font-variant-numeric: tabular-nums;
+    }
+    .limit-warn {
+      margin-top: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+      font-size: 11px;
+      display: none;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 36px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background-color: #d1d5db;
+      transition: 0.2s;
+      border-radius: 999px;
+    }
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 14px;
+      width: 14px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: 0.2s;
+      border-radius: 50%;
+    }
+    input:checked + .slider { background-color: #059669; }
+    input:checked + .slider:before { transform: translateX(16px); }
+    .actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid #f3f4f6;
+    }
+    button {
+      flex: 1;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid #d1d5db;
+      background: #f9fafb;
+      color: #1f2937;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #f3f4f6; }
+    .btn-primary {
+      border-color: #059669;
+      background: #059669;
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: #047857; }
+    .btn-danger {
+      border-color: #fecaca;
+      background: #fef2f2;
+      color: #b91c1c;
+    }
+    .btn-danger:hover { background: #fee2e2; }
+    .footer-note {
+      text-align: center;
+      font-size: 10.5px;
+      color: #6b7280;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Usage Follow Bridge · Gemini</div>
+    <span class="badge">v2.6.1-beta</span>
+  </div>
+
+  <div class="card">
+    <div class="status-row">
+      <span id="connDot" class="dot"></span>
+      <span id="connStatus">Đang kiểm tra kết nối...</span>
+    </div>
+    <div class="row muted" id="lastSync">Chưa có sự kiện nào được gửi.</div>
+    <div class="acct-row">
+      <span class="muted">Tài khoản:</span>
+      <select id="accountSelect" class="acct-select"></select>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="metric">
+      <div class="metric-head">
+        <span class="metric-label">Mức sử dụng hiện tại (5h)</span>
+        <span>
+          <span id="pct5h" class="metric-val text-green">--</span>
+          <span id="cnt5h" class="metric-count">(0 lượt)</span>
+        </span>
+      </div>
+      <div class="bar-bg">
+        <div id="bar5h" class="bar-fill lvl-green"></div>
+      </div>
+      <div class="metric-sub">
+        <span id="reset5h">Chờ đồng bộ từ /usage</span>
+      </div>
+    </div>
+
+    <div class="metric">
+      <div class="metric-head">
+        <span class="metric-label">Hạn mức hằng tuần (7d)</span>
+        <span>
+          <span id="pct7d" class="metric-val text-green">--</span>
+          <span id="cnt7d" class="metric-count">(0 lượt)</span>
+        </span>
+      </div>
+      <div class="bar-bg">
+        <div id="bar7d" class="bar-fill lvl-green"></div>
+      </div>
+      <div class="metric-sub">
+        <span id="reset7d">Chờ đồng bộ từ /usage</span>
+      </div>
+    </div>
+
+    <div id="limitWarn" class="limit-warn"></div>
+  </div>
+
+  <div class="card">
+    <div class="setting-row">
+      <span>Hiện Widget nổi trên Gemini Web</span>
+      <label class="switch">
+        <input type="checkbox" id="showOverlay" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="actions">
+      <button id="openUsageBtn" type="button" class="btn-primary">Mở trang /usage</button>
+      <button id="syncBtn" type="button">Đồng bộ</button>
+      <button id="resetBtn" type="button" class="btn-danger">Đặt lại</button>
+    </div>
+  </div>
+
+  <div class="footer-note" id="actionMsg">Đồng bộ % thực tế từ gemini.google.com/usage về 127.0.0.1:47821</div>
+
+  <script src="usage_math.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

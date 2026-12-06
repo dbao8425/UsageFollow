@@ -1,0 +1,979 @@
+import SwiftUI
+
+func usageColor(_ p: Double) -> Color { p >= 90 ? .red : p >= 70 ? .orange : .green }
+
+func resetText(_ d: Date?) -> String {
+    guard let d else { return "" }
+    let s = Int(d.timeIntervalSinceNow)
+    if s <= 0 { return "Đã reset" }
+    let h = s / 3600, m = (s % 3600) / 60
+    if h >= 24 { return "Reset sau \(h / 24) ngày \(h % 24) giờ" }
+    return h > 0 ? "Reset sau \(h) giờ \(m) phút" : "Reset sau \(m) phút"
+}
+
+enum ProviderTab: String, CaseIterable, Hashable {
+    case all = "Tổng quan"
+    case claude = "Claude"
+    case antigravity = "Antigravity"
+    case gemini = "Gemini"
+    case history = "Lịch sử"
+}
+
+enum HistoryFilter: String, CaseIterable, Hashable {
+    case all = "Tất cả"
+    case claude = "Claude"
+    case antigravity = "Antigravity"
+    case gemini = "Gemini"
+
+    var providerQuery: String? {
+        self == .all ? nil : rawValue
+    }
+}
+
+// MARK: - Native Apple Liquid Glass Modifiers (macOS 26 Tahoe+)
+
+private struct NativeLiquidGlassSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let cornerRadius: CGFloat
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency {
+            content.glassEffect(
+                interactive ? .regular.interactive() : .regular,
+                in: .rect(cornerRadius: cornerRadius)
+            )
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: cornerRadius))
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+        }
+    }
+}
+
+private struct NativeLiquidGlassCapsule: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency {
+            content.glassEffect(interactive ? .regular.interactive() : .regular, in: .capsule)
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+        #else
+        content.background(.regularMaterial, in: Capsule())
+        #endif
+    }
+}
+
+private struct NativeGlassButtonModifier: ViewModifier {
+    let prominent: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            if prominent {
+                content.buttonStyle(.glassProminent)
+            } else {
+                content.buttonStyle(.glass)
+            }
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        if prominent {
+            content.buttonStyle(.borderedProminent)
+        } else {
+            content.buttonStyle(.bordered)
+        }
+    }
+}
+
+private struct TabGlassSelectionModifier: ViewModifier {
+    let active: Bool
+    let id: String
+    let namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            if active {
+                content
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID(id, in: namespace)
+            } else {
+                content
+            }
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        if active {
+            content.background(Color.accentColor.opacity(0.22), in: Capsule())
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func nativeLiquidGlass(cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
+        modifier(NativeLiquidGlassSurface(cornerRadius: cornerRadius, interactive: interactive))
+    }
+
+    func nativeLiquidGlassCapsule(interactive: Bool = false) -> some View {
+        modifier(NativeLiquidGlassCapsule(interactive: interactive))
+    }
+
+    func nativeGlassButton(prominent: Bool = false) -> some View {
+        modifier(NativeGlassButtonModifier(prominent: prominent))
+    }
+}
+
+// MARK: - Reusable Metric & Tag Components
+
+struct MetricBarRow: View {
+    let title: String
+    let percent: Double
+    let resetLabel: String
+    var badge: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                }
+                Spacer()
+                Text("\(fmt2(percent))%")
+                    .monospacedDigit()
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(usageColor(percent))
+            }
+            ProgressView(value: min(max(percent, 0), 100), total: 100)
+                .tint(usageColor(percent))
+            HStack {
+                if !resetLabel.isEmpty {
+                    Text(resetLabel).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Còn \(fmt2(max(0, 100.0 - percent)))%")
+                    .monospacedDigit()
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct TagBadge: View {
+    let text: String
+    var tint: Color = .secondary
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
+// MARK: - History Event Card
+
+private struct UsageEventCard: View {
+    let event: UsageEvent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("\(event.provider) · \(event.accountLabel)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                TagBadge(text: event.surface, tint: .blue)
+                Spacer()
+                Text(event.timeDisplay)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                Text(event.model)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                TagBadge(text: "Effort: \(event.effort)", tint: .purple)
+                Spacer()
+                if event.deltaPercent == 0 && event.newPercent == 0 {
+                    Text("Phiên thủ công")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(fmtDelta2(event.deltaPercent))% → \(fmt2(event.newPercent))% (còn \(fmt2(event.remainingPercent))%)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(event.deltaPercent > 0 ? .red : .green)
+                }
+            }
+
+            if let title = event.conversationTitle, !title.isEmpty {
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            if let prompt = event.promptContent, !prompt.isEmpty {
+                Text(prompt)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: - Main Popover View (Native Apple Liquid Glass)
+
+struct PopoverView: View {
+    @ObservedObject var claudeService: UsageService
+    @ObservedObject var agyService: AntigravityService
+    @ObservedObject var geminiService: GeminiService
+    @ObservedObject var db: UsageDatabase
+    var onLogin: () -> Void = {}
+
+    @State private var selectedTab: ProviderTab = .all
+
+    // Claude inputs
+    @State private var showAddClaude = false
+    @State private var claudeLabelInput = ""
+    @State private var claudeKeyInput = ""
+
+    // Antigravity manual inputs
+    @State private var showManualAgy = false
+    @State private var agyPortInput = ""
+    @State private var agyTokenInput = ""
+
+    // Gemini inputs
+    @State private var showAddGemini = false
+    @State private var geminiLabelInput = ""
+    @State private var geminiEmailInput = ""
+    @State private var geminiKeyInput = ""
+
+    @State private var showManualGeminiLog = false
+    @State private var manualGeminiAccountId = ""
+    @State private var manualGeminiModel = "Gemini 2.5 Pro"
+    @State private var manualGeminiEffort = "Standard"
+    @State private var manualGeminiSurface = ""
+    @State private var manualGeminiTitle = ""
+    @State private var manualGeminiPrompt = ""
+
+    // History inputs
+    @State private var historyFilter: HistoryFilter = .all
+    @State private var exportNotice: String?
+
+    @Namespace private var glassNS
+    @Namespace private var historyFilterNS
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 10) {
+                mainLayout
+            }
+        } else {
+            mainLayout
+        }
+        #else
+        mainLayout
+        #endif
+    }
+
+    private var mainLayout: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerBar
+            tabBar
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch selectedTab {
+                    case .all:
+                        claudeSection(compact: true)
+                        antigravitySection(compact: true)
+                        geminiSummarySection
+                        recentHistorySnippet
+                    case .claude:
+                        claudeSection(compact: false)
+                    case .antigravity:
+                        antigravitySection(compact: false)
+                    case .gemini:
+                        geminiSection
+                    case .history:
+                        historySection
+                    }
+                }
+            }
+            .frame(maxHeight: 460)
+
+            footerBar
+        }
+        .padding(12)
+        .frame(width: 420)
+    }
+
+    // MARK: - Header, Tabs & Footer
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Text("Usage Follow").font(.headline)
+            Text("v2.5")
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .nativeLiquidGlassCapsule()
+            Spacer()
+            if claudeService.loading || agyService.loading || geminiService.loading {
+                ProgressView().controlSize(.small)
+            }
+            Button {
+                claudeService.refresh()
+                agyService.refresh()
+                geminiService.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .nativeLiquidGlassCapsule(interactive: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 3) {
+            ForEach(ProviderTab.allCases, id: \.self) { tab in
+                let active = selectedTab == tab
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.caption2.weight(active ? .semibold : .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .modifier(TabGlassSelectionModifier(active: active, id: "activeTab", namespace: glassNS))
+            }
+        }
+        .padding(4)
+        .nativeLiquidGlassCapsule()
+    }
+
+    private var footerBar: some View {
+        HStack {
+            if let t = [claudeService.lastUpdated, agyService.lastUpdated, geminiService.lastUpdated].compactMap({ $0 }).max() {
+                Text("Cập nhật \(t.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("SQLite · 2-decimal")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Mở DB") { db.openDBFolder() }
+                .controlSize(.small)
+                .nativeGlassButton()
+            Button("Thoát") { NSApp.terminate(nil) }
+                .controlSize(.small)
+                .nativeGlassButton()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .nativeLiquidGlass(cornerRadius: 12)
+    }
+
+    // MARK: - Claude Section
+
+    @ViewBuilder
+    private func claudeSection(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("CLAUDE").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(claudeService.accounts.filter(\.enabled).count)/\(claudeService.accounts.count) tài khoản")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if claudeService.accounts.isEmpty {
+                Button(action: { claudeService.importFromClaudeDesktop(label: claudeLabelInput) }) {
+                    Text("Đồng bộ từ Claude Desktop (1-Click)").frame(maxWidth: .infinity)
+                }
+                .nativeGlassButton(prominent: true)
+                .controlSize(.small)
+
+                if !compact {
+                    Button("Đồng bộ từ Trình duyệt (1-Click)") {
+                        claudeService.importFromBrowser(label: claudeLabelInput)
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
+                }
+            } else {
+                ForEach(claudeService.accounts) { acct in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(acct.label)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if let email = acct.email, !email.isEmpty {
+                                Text(email)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if acct.loading {
+                                ProgressView().controlSize(.mini)
+                            }
+                            if !compact {
+                                Toggle("", isOn: Binding(
+                                    get: { acct.enabled },
+                                    set: { claudeService.toggleAccount(id: acct.id, enabled: $0) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .labelsHidden()
+
+                                Button {
+                                    claudeService.removeAccount(id: acct.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption2)
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if acct.enabled, let u = acct.usage {
+                            if let fh = u.five_hour {
+                                MetricBarRow(title: "Phiên 5 giờ", percent: fh.percent, resetLabel: resetText(fh.resetDate))
+                            }
+                            if let sd = u.seven_day {
+                                MetricBarRow(title: "Hàng tuần (tất cả model)", percent: sd.percent, resetLabel: resetText(sd.resetDate))
+                            }
+                            if !compact {
+                                if let op = u.seven_day_opus {
+                                    MetricBarRow(title: "Hàng tuần - Opus", percent: op.percent, resetLabel: resetText(op.resetDate))
+                                }
+                                if let sn = u.seven_day_sonnet {
+                                    MetricBarRow(title: "Hàng tuần - Sonnet", percent: sn.percent, resetLabel: resetText(sn.resetDate))
+                                }
+                            }
+                        } else if !acct.enabled {
+                            Text("Đã tắt theo dõi")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else if acct.loading {
+                            Text("Đang tải hạn mức...")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let err = acct.error {
+                            Text(err).font(.caption2).foregroundStyle(.red)
+                        }
+                    }
+                    .padding(8)
+                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            if let globalErr = claudeService.error {
+                Text(globalErr).font(.caption2).foregroundStyle(.red)
+            }
+
+            if !compact {
+                DisclosureGroup("Thêm tài khoản Claude", isExpanded: $showAddClaude) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("Nhãn tài khoản (vd: Cá nhân, Công việc)", text: $claudeLabelInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+
+                        HStack(spacing: 6) {
+                            Button("Claude Desktop") {
+                                claudeService.importFromClaudeDesktop(label: claudeLabelInput)
+                                claudeLabelInput = ""
+                            }
+                            .nativeGlassButton(prominent: true)
+                            .controlSize(.small)
+
+                            Button("Trình duyệt") {
+                                claudeService.importFromBrowser(label: claudeLabelInput)
+                                claudeLabelInput = ""
+                            }
+                            .nativeGlassButton()
+                            .controlSize(.small)
+
+                            Button("Web Login") { onLogin() }
+                                .nativeGlassButton()
+                                .controlSize(.small)
+                        }
+
+                        HStack(spacing: 6) {
+                            SecureField("sk-ant-sid...", text: $claudeKeyInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Button("Lưu") {
+                                claudeService.addAccount(label: claudeLabelInput, rawKey: claudeKeyInput)
+                                claudeLabelInput = ""
+                                claudeKeyInput = ""
+                            }
+                            .nativeGlassButton()
+                            .controlSize(.small)
+                            .disabled(claudeKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.semibold))
+            }
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    // MARK: - Antigravity Section
+
+    @ViewBuilder
+    private func antigravitySection(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("ANTIGRAVITY").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                if let plan = agyService.plan {
+                    if let email = plan.email, !email.isEmpty {
+                        TagBadge(text: email, tint: .teal)
+                    }
+                    if let pName = plan.planName, !pName.isEmpty {
+                        TagBadge(text: pName, tint: .indigo)
+                    }
+                }
+                Spacer()
+                Text(agyService.connected ? "Đang chạy" : "Ngoại tuyến")
+                    .font(.caption2)
+                    .foregroundStyle(agyService.connected ? .green : .secondary)
+            }
+
+            if let plan = agyService.plan,
+               let avail = plan.availableCredits,
+               let monthly = plan.monthlyCredits,
+               monthly > 0 {
+                let pct = Double(max(0, monthly - avail)) / Double(monthly) * 100.0
+                MetricBarRow(title: "Prompt Credits (\(avail)/\(monthly))", percent: pct, resetLabel: plan.planName ?? "Chu kỳ tháng")
+            }
+
+            let list = compact ? Array(agyService.models.prefix(3)) : agyService.models
+            ForEach(list) { m in
+                MetricBarRow(
+                    title: m.label,
+                    percent: m.usedPercent,
+                    resetLabel: resetText(m.resetDate),
+                    badge: compact ? nil : m.effort
+                )
+            }
+
+            if let e = agyService.error {
+                Text(e).font(.caption2).foregroundStyle(.red)
+            }
+
+            if !compact {
+                if !agyService.savedAccounts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Tài khoản Antigravity đã lưu")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(agyService.savedAccounts) { acct in
+                            HStack {
+                                Text(acct.label).font(.caption2).lineLimit(1)
+                                Spacer()
+                                Button {
+                                    agyService.removeSavedAccount(id: acct.id)
+                                } label: {
+                                    Image(systemName: "trash").font(.caption2).foregroundColor(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+
+                DisclosureGroup("Cấu hình thủ công (Port / CSRF Token)", isExpanded: $showManualAgy) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField("Port (vd: 42100)", text: $agyPortInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .frame(width: 110)
+                            SecureField("CSRF Token", text: $agyTokenInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                        }
+                        HStack {
+                            Button("Lưu Port/Token") {
+                                agyService.saveManualConfig(port: agyPortInput, token: agyTokenInput)
+                            }
+                            .nativeGlassButton(prominent: true)
+                            .controlSize(.small)
+                            .disabled(agyPortInput.isEmpty || agyTokenInput.isEmpty)
+
+                            if agyService.manualConfigured {
+                                Button("Xoá cấu hình") {
+                                    agyService.clearManualConfig()
+                                    agyPortInput = ""
+                                    agyTokenInput = ""
+                                }
+                                .nativeGlassButton()
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.semibold))
+            }
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    // MARK: - Gemini Section (Separate Pool)
+
+    private var geminiSummarySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("GEMINI").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                TagBadge(text: "Pool riêng biệt", tint: .orange)
+                Spacer()
+                Text("\(geminiService.accounts.count) tài khoản")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            let totalModels = geminiService.accounts.flatMap(\.models).count
+            if geminiService.accounts.isEmpty {
+                Text("Chưa có tài khoản Gemini. Mở tab Gemini để thêm API key hoặc ghi phiên Web/App.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Đã cấu hình \(geminiService.accounts.count) tài khoản · \(totalModels) model API đã xác minh.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    private var geminiSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("GEMINI").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                TagBadge(text: "Pool độc lập với Antigravity", tint: .orange)
+                Spacer()
+            }
+
+            Text("Quota Gemini Web / Gemini API sử dụng hạn mức riêng biệt, không dùng chung pool với Antigravity IDE.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+
+            if geminiService.accounts.isEmpty {
+                Text("Chưa có tài khoản Gemini nào.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(geminiService.accounts) { acct in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(acct.label).font(.caption.weight(.semibold)).lineLimit(1)
+                            if let email = acct.email, !email.isEmpty {
+                                Text(email).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            if acct.verified {
+                                TagBadge(text: "API OK", tint: .green)
+                            } else if acct.hasApiKey {
+                                TagBadge(text: "Có API Key", tint: .blue)
+                            } else {
+                                TagBadge(text: "Web/App", tint: .secondary)
+                            }
+                            Spacer()
+                            if acct.loading { ProgressView().controlSize(.mini) }
+                            Button {
+                                geminiService.removeAccount(id: acct.id)
+                            } label: {
+                                Image(systemName: "trash").font(.caption2).foregroundColor(.red)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if !acct.models.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(acct.models.prefix(5)) { model in
+                                    HStack {
+                                        Text(model.displayName).font(.caption2.weight(.medium)).lineLimit(1)
+                                        Spacer()
+                                        Text(model.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+
+                        if let err = acct.error {
+                            Text(err).font(.caption2).foregroundStyle(.red)
+                        }
+                    }
+                    .padding(8)
+                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            DisclosureGroup("Thêm tài khoản Gemini", isExpanded: $showAddGemini) {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Nhãn (vd: Gemini Pro Cá nhân)", text: $geminiLabelInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    TextField("Email (tuỳ chọn)", text: $geminiEmailInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    SecureField("Gemini API Key (AIza... - tuỳ chọn)", text: $geminiKeyInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button("Lưu tài khoản Gemini") {
+                        geminiService.addAccount(
+                            label: geminiLabelInput,
+                            email: geminiEmailInput.isEmpty ? nil : geminiEmailInput,
+                            apiKey: geminiKeyInput.isEmpty ? nil : geminiKeyInput
+                        )
+                        geminiLabelInput = ""
+                        geminiEmailInput = ""
+                        geminiKeyInput = ""
+                    }
+                    .nativeGlassButton(prominent: true)
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption.weight(.semibold))
+
+            DisclosureGroup("Ghi phiên Gemini thủ công (Web/App)", isExpanded: $showManualGeminiLog) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !geminiService.accounts.isEmpty {
+                        Picker("Tài khoản", selection: $manualGeminiAccountId) {
+                            ForEach(geminiService.accounts) { a in
+                                Text(a.label).tag(a.id)
+                            }
+                        }
+                        .font(.caption)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("Model (vd: Gemini 2.5 Pro)", text: $manualGeminiModel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Picker("Effort", selection: $manualGeminiEffort) {
+                            Text("Standard").tag("Standard")
+                            Text("Deep Think").tag("Deep Think")
+                            Text("High").tag("High")
+                            Text("Medium").tag("Medium")
+                            Text("Low").tag("Low")
+                        }
+                        .frame(width: 120)
+                        .font(.caption)
+                    }
+                    TextField("Bề mặt (để trống = tự nhận diện)", text: $manualGeminiSurface)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    TextField("Tiêu đề hội thoại (tuỳ chọn)", text: $manualGeminiTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    TextField("Nội dung prompt (tuỳ chọn)", text: $manualGeminiPrompt)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button("Ghi vào lịch sử DB") {
+                        let chosenId = manualGeminiAccountId.isEmpty ? geminiService.accounts.first?.id : manualGeminiAccountId
+                        geminiService.logManualSession(
+                            accountId: chosenId,
+                            model: manualGeminiModel,
+                            effort: manualGeminiEffort,
+                            title: manualGeminiTitle.isEmpty ? nil : manualGeminiTitle,
+                            prompt: manualGeminiPrompt.isEmpty ? nil : manualGeminiPrompt,
+                            surface: manualGeminiSurface.isEmpty ? nil : manualGeminiSurface
+                        )
+                        manualGeminiTitle = ""
+                        manualGeminiPrompt = ""
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    // MARK: - History Section (SQLite)
+
+    private var recentHistorySnippet: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("LỊCH SỬ GẦN ĐÂY").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Xem tất cả →") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        selectedTab = .history
+                    }
+                }
+                .font(.caption2)
+                .buttonStyle(.borderless)
+            }
+
+            if db.events.isEmpty {
+                Text("Chưa có biến động >= 0.05% (tự kiểm tra mỗi 60s)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(db.events.prefix(3)) { ev in
+                    UsageEventCard(event: ev)
+                }
+            }
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LỊCH SỬ TIÊU THỤ (SQLite)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Xuất CSV") {
+                    if let url = db.exportCSV() {
+                        exportNotice = "Đã xuất \(url.lastPathComponent)"
+                    }
+                }
+                .font(.caption2)
+                .nativeGlassButton()
+                .controlSize(.mini)
+
+                Button("Mở DB") {
+                    db.openDBFolder()
+                }
+                .font(.caption2)
+                .nativeGlassButton()
+                .controlSize(.mini)
+
+                Button("Xoá") {
+                    db.clearEvents()
+                    exportNotice = nil
+                }
+                .font(.caption2)
+                .nativeGlassButton()
+                .controlSize(.mini)
+            }
+
+            HStack(spacing: 4) {
+                ForEach(HistoryFilter.allCases, id: \.self) { f in
+                    let active = historyFilter == f
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            historyFilter = f
+                        }
+                    } label: {
+                        Text(f.rawValue)
+                            .font(.caption2.weight(active ? .semibold : .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(TabGlassSelectionModifier(active: active, id: "historyFilter", namespace: historyFilterNS))
+                }
+            }
+            .padding(3)
+            .nativeLiquidGlassCapsule()
+
+            if let exportNotice {
+                Text(exportNotice)
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+
+            let filtered = db.events.filter { ev in
+                guard let prov = historyFilter.providerQuery else { return true }
+                return ev.provider == prov
+            }
+
+            if filtered.isEmpty {
+                Text("Chưa có bản ghi phù hợp.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                LazyVStack(spacing: 6) {
+                    ForEach(filtered.prefix(60)) { ev in
+                        UsageEventCard(event: ev)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .nativeLiquidGlass(cornerRadius: 14)
+    }
+}

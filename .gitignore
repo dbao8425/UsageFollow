@@ -1,0 +1,29 @@
+# Rust / Windows build artifacts
+windows/target/
+**/target/
+*.pdb
+
+# Swift / macOS build artifacts
+.build/
+macos/.build/
+macos/UsageFollow.app/
+.swiftpm/
+
+# Local databases, encrypted credentials, logs & temp files
+.claude/
+*.db
+*.db-wal
+*.db-shm
+*.enc
+*.log
+*.tmp
+*.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Keep release snapshots & binaries tracked
+!releases/
+!releases/**

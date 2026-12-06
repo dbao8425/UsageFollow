@@ -1,0 +1,1089 @@
+import Foundation
+import Combine
+
+struct AntigravityModelQuota: Identifiable, Sendable {
+    let id: String
+    let label: String
+    let effort: String
+    let usedPercent: Double
+    let remainingPercent: Double
+    let resetsAt: String?
+    let resetDate: Date?
+}
+
+struct AntigravityPlanInfo: Sendable {
+    let email: String?
+    let planName: String?
+    let availableCredits: Int?
+    let monthlyCredits: Int?
+}
+
+struct AntigravityConversationSummary: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let model: String?
+}
+
+struct AgyQuotaWindow: Identifiable, Sendable {
+    var id: String { label }
+    let label: String
+    let usedPercent: Double
+    let remainingPercent: Double
+    let resetsAt: String?
+    let resetDate: Date?
+}
+
+struct AgyQuotaGroup: Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    var windows: [AgyQuotaWindow]
+}
+
+private final class LoopbackTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.host == "127.0.0.1",
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
+@MainActor
+final class AntigravityService: ObservableObject {
+    @Published var connected = false
+    @Published var loading = false
+    @Published var loggingInGoogle = false
+    @Published var error: String?
+    @Published var lastUpdated: Date?
+    @Published var plan: AntigravityPlanInfo?
+    @Published var models: [AntigravityModelQuota] = []
+    @Published var quotaGroups: [AgyQuotaGroup] = []
+    @Published var quotaNote: String?
+    @Published var recentConversations: [AntigravityConversationSummary] = []
+    @Published var savedAccounts: [AccountRecord] = []
+    @Published var manualConfigured: Bool = false
+    @Published var connectionMode: String?
+    @Published var turnCount5h: Int = 0
+    @Published var turnCount7d: Int = 0
+
+    private let db: UsageDatabase
+    private var lastModelPercents: [String: Double] = [:]
+    private var timer: Timer?
+    private let tlsDelegate = LoopbackTLSDelegate()
+    private lazy var loopbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        return URLSession(configuration: cfg, delegate: tlsDelegate, delegateQueue: nil)
+    }()
+    private let cloudSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        return URLSession(configuration: cfg)
+    }()
+
+    init(db: UsageDatabase) {
+        self.db = db
+        self.manualConfigured = !(Keychain.get("agyPort") ?? "").isEmpty && !(Keychain.get("agyToken") ?? "").isEmpty
+        self.savedAccounts = db.listAccounts(provider: "Antigravity")
+        self.turnCount5h = db.countProviderEvents(provider: "Antigravity", hours: 5)
+        self.turnCount7d = db.countProviderEvents(provider: "Antigravity", hours: 168)
+    }
+
+    var maxUsedPercent: Double? {
+        let modelMax = models.map(\.usedPercent).max()
+        let groupMax = quotaGroups.flatMap(\.windows).map(\.usedPercent).max()
+        return [modelMax, groupMax].compactMap { $0 }.max()
+    }
+
+    func start() {
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    func saveManualConfig(port: String, token: String) {
+        let p = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !t.isEmpty else { return }
+        Keychain.set(p, for: "agyPort")
+        Keychain.set(t, for: "agyToken")
+        manualConfigured = true
+        error = nil
+        refresh()
+    }
+
+    func clearManualConfig() {
+        Keychain.delete("agyPort")
+        Keychain.delete("agyToken")
+        manualConfigured = false
+        error = nil
+        refresh()
+    }
+
+    func addCloudAccountToken(label: String, accessToken: String) {
+        var cleanToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanToken.lowercased().hasPrefix("bearer ") {
+            cleanToken = String(cleanToken.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleanToken.isEmpty else {
+            error = "Vui lòng nhập Google OAuth Access Token hợp lệ."
+            return
+        }
+
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = cleanLabel.isEmpty ? "Antigravity Cloud" : cleanLabel
+        let id = "agy_cloud:\(Int(Date().timeIntervalSince1970))"
+
+        Keychain.set(cleanToken, for: "acct:\(id):secret")
+        db.upsertAccount(AccountRecord(
+            id: id,
+            provider: "Antigravity",
+            label: finalLabel,
+            email: nil,
+            orgId: nil,
+            enabled: true,
+            createdAt: ISO8601DateFormatter().string(from: Date())
+        ))
+        savedAccounts = db.listAccounts(provider: "Antigravity")
+        error = nil
+        refresh()
+    }
+
+    func loginWithGoogle(label: String = "") {
+        guard !loggingInGoogle else { return }
+        loggingInGoogle = true
+        error = nil
+        let targetLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Antigravity Google"
+            : label.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Task.detached(priority: .userInitiated) {
+            let res = AgyOAuth.loginViaBrowser()
+            var resolvedEmail: String?
+            if case .success(let tokens) = res {
+                resolvedEmail = await Self.fetchGoogleUserinfoEmail(accessToken: tokens.accessToken)
+            }
+            let fetchedEmail = resolvedEmail
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.loggingInGoogle = false
+                switch res {
+                case .success(let tokens):
+                    let id = fetchedEmail.map { "agy_cloud:\($0.lowercased())" }
+                        ?? "agy_cloud:\(Int(Date().timeIntervalSince1970))"
+                    let finalLabel = (targetLabel == "Antigravity Google" && fetchedEmail != nil)
+                        ? "Cloud (\(fetchedEmail!))"
+                        : targetLabel
+                    Keychain.set(tokens.accessToken, for: "acct:\(id):secret")
+                    if let rt = tokens.refreshToken, !rt.isEmpty {
+                        Keychain.set(rt, for: "acct:\(id):refresh")
+                    }
+                    Keychain.set(String(tokens.expiresAt), for: "acct:\(id):expiry")
+                    self.db.upsertAccount(AccountRecord(
+                        id: id,
+                        provider: "Antigravity",
+                        label: finalLabel,
+                        email: fetchedEmail,
+                        orgId: nil,
+                        enabled: true,
+                        createdAt: ISO8601DateFormatter().string(from: Date())
+                    ))
+                    self.savedAccounts = self.db.listAccounts(provider: "Antigravity")
+                    self.error = nil
+                    self.refresh()
+                case .failure(let err):
+                    self.error = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    func importGcloudToken(label: String = "") {
+        error = nil
+        let targetLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Antigravity Cloud (gcloud)"
+            : label.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Task.detached { [weak self] in
+            let tokenResult = Self.readGcloudAccessToken()
+            await MainActor.run {
+                guard let self else { return }
+                switch tokenResult {
+                case .success(let token):
+                    self.addCloudAccountToken(label: targetLabel, accessToken: token)
+                case .failure(let err):
+                    self.error = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    func toggleAccount(id: String, enabled: Bool) {
+        db.setAccountEnabled(id: id, enabled: enabled)
+        savedAccounts = db.listAccounts(provider: "Antigravity")
+        if enabled {
+            refresh()
+        }
+    }
+
+    func removeAccount(id: String) {
+        Keychain.delete("acct:\(id):secret")
+        Keychain.delete("acct:\(id):refresh")
+        Keychain.delete("acct:\(id):expiry")
+        db.deleteAccount(id: id)
+        savedAccounts = db.listAccounts(provider: "Antigravity")
+        refresh()
+    }
+
+    func removeSavedAccount(id: String) {
+        removeAccount(id: id)
+    }
+
+    func refresh() {
+        guard !loading else { return }
+        loading = true
+        error = nil
+
+        turnCount5h = db.countProviderEvents(provider: "Antigravity", hours: 5)
+        turnCount7d = db.countProviderEvents(provider: "Antigravity", hours: 168)
+
+        let manualPort = Keychain.get("agyPort")
+        let manualToken = Keychain.get("agyToken")
+
+        let allAccounts = db.listAccounts(provider: "Antigravity")
+        savedAccounts = allAccounts
+        let cloudAccounts: [(AccountRecord, String)] = allAccounts
+            .filter { $0.enabled && $0.id.hasPrefix("agy_cloud:") }
+            .compactMap { acct in
+                guard let tok = Keychain.get("acct:\(acct.id):secret"), !tok.isEmpty else { return nil }
+                return (acct, tok)
+            }
+
+        Task.detached { [weak self] in
+            guard let self else { return }
+
+            let localRes = await self.fetchLocalStatus(manualPort: manualPort, manualToken: manualToken)
+
+            var cloudResults: [(AccountRecord, AntigravityPlanInfo?, [AntigravityModelQuota], [AgyQuotaGroup], String?)] = []
+            var cloudLastError: Error?
+            for (acct, initialTok) in cloudAccounts {
+                var tok = initialTok
+                let expiry = Int(Keychain.get("acct:\(acct.id):expiry") ?? "0") ?? 0
+                let now = Int(Date().timeIntervalSince1970)
+                if (tok.isEmpty || (expiry > 0 && expiry < now + 90)),
+                   let rt = Keychain.get("acct:\(acct.id):refresh"), !rt.isEmpty {
+                    if case .success(let refreshed) = AgyOAuth.refreshAccessToken(rt) {
+                        tok = refreshed.accessToken
+                        Keychain.set(refreshed.accessToken, for: "acct:\(acct.id):secret")
+                        Keychain.set(String(refreshed.expiresAt), for: "acct:\(acct.id):expiry")
+                        if let newRT = refreshed.refreshToken, !newRT.isEmpty {
+                            Keychain.set(newRT, for: "acct:\(acct.id):refresh")
+                        }
+                    }
+                }
+                do {
+                    let (cPlan, cModels) = try await self.fetchCloudStatus(
+                        accessToken: tok,
+                        cachedEmail: acct.email,
+                        fallbackLabel: acct.label
+                    )
+                    let (cGroups, cNote) = await self.fetchQuotaGroups(accessToken: tok)
+                    cloudResults.append((acct, cPlan, cModels, cGroups, cNote))
+                } catch {
+                    cloudLastError = error
+                }
+            }
+
+            let finalCloudResults = cloudResults
+            let finalCloudLastError = cloudLastError
+
+            await MainActor.run {
+                self.loading = false
+
+                var mergedPlan: AntigravityPlanInfo?
+                var mergedModels: [AntigravityModelQuota] = []
+                var mergedQuotaGroups: [AgyQuotaGroup] = []
+                var mergedQuotaNote: String?
+                var seenLabels = Set<String>()
+                var convs: [AntigravityConversationSummary] = []
+                var modes: [String] = []
+                var primaryAcctId = "agy:local"
+                var primaryAcctLabel = "Antigravity"
+
+                if case .success(let local) = localRes {
+                    mergedPlan = local.plan
+                    convs = local.conversations
+                    modes.append(local.mode)
+                    if let email = local.plan?.email, !email.isEmpty {
+                        primaryAcctId = "agy:\(email)"
+                        primaryAcctLabel = email
+                    } else if let pn = local.plan?.planName, !pn.isEmpty {
+                        primaryAcctLabel = pn
+                    }
+
+                    self.db.upsertAccount(AccountRecord(
+                        id: primaryAcctId,
+                        provider: "Antigravity",
+                        label: primaryAcctLabel,
+                        email: local.plan?.email,
+                        orgId: nil,
+                        enabled: true,
+                        createdAt: ISO8601DateFormatter().string(from: Date())
+                    ))
+
+                    for q in local.quotas where seenLabels.insert(q.label).inserted {
+                        mergedModels.append(q)
+                    }
+                }
+
+                if !finalCloudResults.isEmpty {
+                    modes.append("Cloud OAuth")
+                    for (acct, cPlan, cModels, cGroups, cNote) in finalCloudResults {
+                        if mergedPlan == nil {
+                            mergedPlan = cPlan
+                            primaryAcctId = acct.id
+                            primaryAcctLabel = cPlan?.email ?? acct.label
+                        }
+                        if let email = cPlan?.email, !email.isEmpty {
+                            self.db.updateAccountMeta(id: acct.id, email: email, orgId: nil)
+                        }
+                        for q in cModels where seenLabels.insert(q.label).inserted {
+                            mergedModels.append(q)
+                        }
+                        if mergedQuotaGroups.isEmpty && !cGroups.isEmpty {
+                            mergedQuotaGroups = cGroups
+                        }
+                        if mergedQuotaNote == nil {
+                            mergedQuotaNote = cNote
+                        }
+                    }
+                }
+
+                self.savedAccounts = self.db.listAccounts(provider: "Antigravity")
+
+                if !modes.isEmpty {
+                    let changedModels = mergedModels.filter { q in
+                        guard let prev = self.lastModelPercents[q.label] else { return false }
+                        return abs(round2(q.usedPercent - prev)) >= 0.05
+                    }
+                    var changedGroupWindows: [(String, AgyQuotaWindow, Double)] = []
+                    for g in mergedQuotaGroups {
+                        for w in g.windows {
+                            let key = "\(g.name) · \(w.label)"
+                            if let prev = self.lastModelPercents[key], abs(round2(w.usedPercent - prev)) >= 0.05 {
+                                changedGroupWindows.append((key, w, prev))
+                            }
+                        }
+                    }
+
+                    let hasAnyDelta = !changedModels.isEmpty || !changedGroupWindows.isEmpty
+                    let surface = hasAnyDelta ? SurfaceDetector.detectSurface(for: "Antigravity") : "Antigravity IDE/App"
+                    let meta = hasAnyDelta ? Self.readLatestBrainMetadata() : nil
+
+                    for q in mergedModels {
+                        if let prev = self.lastModelPercents[q.label], abs(round2(q.usedPercent - prev)) >= 0.05 {
+                            self.db.recordEvent(NewUsageEvent(
+                                provider: "Antigravity",
+                                accountId: primaryAcctId,
+                                accountLabel: primaryAcctLabel,
+                                model: q.label,
+                                effort: q.effort,
+                                scope: "AGY · \(q.label)",
+                                conversationId: meta?.conversationId,
+                                conversationTitle: meta?.title,
+                                promptContent: meta?.prompt,
+                                surface: surface,
+                                oldPercent: prev,
+                                newPercent: q.usedPercent,
+                                resetsAt: q.resetsAt
+                            ))
+                        }
+                        self.lastModelPercents[q.label] = q.usedPercent
+                    }
+
+                    for g in mergedQuotaGroups {
+                        for w in g.windows {
+                            let key = "\(g.name) · \(w.label)"
+                            if let prev = self.lastModelPercents[key], abs(round2(w.usedPercent - prev)) >= 0.05, changedModels.isEmpty {
+                                self.db.recordEvent(NewUsageEvent(
+                                    provider: "Antigravity",
+                                    accountId: primaryAcctId,
+                                    accountLabel: primaryAcctLabel,
+                                    model: g.name,
+                                    effort: "Standard",
+                                    scope: key,
+                                    conversationId: meta?.conversationId,
+                                    conversationTitle: meta?.title,
+                                    promptContent: meta?.prompt,
+                                    surface: surface,
+                                    oldPercent: prev,
+                                    newPercent: w.usedPercent,
+                                    resetsAt: w.resetsAt
+                                ))
+                            }
+                            self.lastModelPercents[key] = w.usedPercent
+                        }
+                    }
+
+                    self.connected = true
+                    self.plan = mergedPlan
+                    self.models = mergedModels
+                    self.quotaGroups = mergedQuotaGroups
+                    self.quotaNote = mergedQuotaNote
+                    self.recentConversations = convs
+                    self.connectionMode = modes.joined(separator: " + ")
+                    self.lastUpdated = Date()
+                    self.error = nil
+                    self.turnCount5h = self.db.countProviderEvents(provider: "Antigravity", hours: 5)
+                    self.turnCount7d = self.db.countProviderEvents(provider: "Antigravity", hours: 168)
+                } else {
+                    self.connected = false
+                    self.connectionMode = nil
+                    self.quotaGroups = []
+                    if let cErr = finalCloudLastError {
+                        self.error = cErr.localizedDescription
+                    } else if case .failure(let lErr) = localRes {
+                        self.error = lErr.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Cloud Mode (cloudcode-pa.googleapis.com, parity with Windows antigravity_service.rs)
+
+    private nonisolated static func fetchGoogleUserinfoEmail(accessToken: String) async -> String? {
+        guard let url = URL(string: "https://www.googleapis.com/oauth2/v2/userinfo") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let email = (json["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              email.contains("@") else {
+            return nil
+        }
+        return email
+    }
+
+    private nonisolated static func extractGoogleError(_ data: Data, code: Int) -> String {
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = json["error"] as? [String: Any],
+           let msg = err["message"] as? String, !msg.isEmpty {
+            return "Antigravity Cloud API HTTP \(code): \(msg.prefix(200))"
+        }
+        return "Antigravity Cloud API HTTP \(code)"
+    }
+
+    private nonisolated func fetchCloudStatus(
+        accessToken: String,
+        cachedEmail: String?,
+        fallbackLabel: String
+    ) async throws -> (AntigravityPlanInfo?, [AntigravityModelQuota]) {
+        let sess = await MainActor.run { self.cloudSession }
+        let baseURLs = [
+            "https://cloudcode-pa.googleapis.com",
+            "https://daily-cloudcode-pa.sandbox.googleapis.com"
+        ]
+        let loadBody = #"{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#.data(using: .utf8)
+
+        var activeBase: String?
+        var loadJson: [String: Any]?
+        var lastErr: Error?
+
+        for base in baseURLs {
+            guard let url = URL(string: "\(base)/v1internal:loadCodeAssist") else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+            req.httpBody = loadBody
+
+            do {
+                let (data, resp) = try await sess.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code) {
+                    activeBase = base
+                    loadJson = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                    break
+                }
+                lastErr = NSError(domain: "AntigravityCloud", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: Self.extractGoogleError(data, code: code)
+                ])
+            } catch {
+                lastErr = error
+            }
+        }
+
+        guard let loadJson, let baseURL = activeBase else {
+            throw lastErr ?? NSError(domain: "AntigravityCloud", code: 0, userInfo: [
+                NSLocalizedDescriptionKey: "Không kết nối được Antigravity Cloud API."
+            ])
+        }
+
+        var projectId: String?
+        if let pStr = loadJson["cloudaicompanionProject"] as? String {
+            projectId = pStr
+        } else if let pObj = loadJson["cloudaicompanionProject"] as? [String: Any] {
+            projectId = pObj["id"] as? String
+        }
+
+        let paidTier = loadJson["paidTier"] as? [String: Any]
+        let curTier = loadJson["currentTier"] as? [String: Any]
+        let tierName = (paidTier?["name"] as? String)
+            ?? (curTier?["name"] as? String)
+            ?? (paidTier?["id"] as? String)
+            ?? (curTier?["id"] as? String)
+            ?? "Cloud OAuth"
+
+        var email = (loadJson["email"] as? String) ?? (loadJson["userEmail"] as? String)
+        if email == nil || !(email!.contains("@")) {
+            email = cachedEmail
+        }
+        if email == nil || !(email!.contains("@")) {
+            email = await Self.fetchGoogleUserinfoEmail(accessToken: accessToken)
+        }
+
+        var modelsReq = URLRequest(url: URL(string: "\(baseURL)/v1internal:fetchAvailableModels")!, timeoutInterval: 15)
+        modelsReq.httpMethod = "POST"
+        modelsReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        modelsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        modelsReq.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+        if let projectId, !projectId.isEmpty {
+            modelsReq.httpBody = try? JSONSerialization.data(withJSONObject: ["project": projectId])
+        } else {
+            modelsReq.httpBody = "{}".data(using: .utf8)
+        }
+
+        let (modelsData, modelsResp) = try await sess.data(for: modelsReq)
+        let modelsCode = (modelsResp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(modelsCode) else {
+            throw NSError(domain: "AntigravityCloud", code: modelsCode, userInfo: [
+                NSLocalizedDescriptionKey: Self.extractGoogleError(modelsData, code: modelsCode)
+            ])
+        }
+
+        let modelsRoot = (try? JSONSerialization.jsonObject(with: modelsData) as? [String: Any]) ?? [:]
+        var quotas: [AntigravityModelQuota] = []
+        var seen = Set<String>()
+
+        if let modelDict = modelsRoot["models"] as? [String: [String: Any]] {
+            for (modelId, info) in modelDict.sorted(by: { $0.key < $1.key }) {
+                guard let qi = info["quotaInfo"] as? [String: Any],
+                      let rawRem = (qi["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
+                let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? modelId
+                let cleanLabel = label.isEmpty ? modelId : label
+                guard seen.insert(cleanLabel).inserted else { continue }
+                let remFrac = min(max(rawRem, 0.0), 1.0)
+                let remPct = remFrac * 100.0
+                let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+                let resetsAt = qi["resetTime"] as? String
+                quotas.append(AntigravityModelQuota(
+                    id: modelId,
+                    label: cleanLabel,
+                    effort: Self.parseEffort(from: cleanLabel),
+                    usedPercent: usedPct,
+                    remainingPercent: remPct,
+                    resetsAt: resetsAt,
+                    resetDate: parseISO(resetsAt)
+                ))
+            }
+        } else if let modelArr = modelsRoot["models"] as? [[String: Any]] {
+            for info in modelArr {
+                let qi = (info["quotaInfo"] as? [String: Any]) ?? info
+                guard let rawRem = (qi["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
+                let modelId = (info["model"] as? String) ?? (info["id"] as? String) ?? UUID().uuidString
+                let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? modelId
+                let cleanLabel = label.isEmpty ? modelId : label
+                guard seen.insert(cleanLabel).inserted else { continue }
+                let remFrac = min(max(rawRem, 0.0), 1.0)
+                let remPct = remFrac * 100.0
+                let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+                let resetsAt = qi["resetTime"] as? String
+                quotas.append(AntigravityModelQuota(
+                    id: modelId,
+                    label: cleanLabel,
+                    effort: Self.parseEffort(from: cleanLabel),
+                    usedPercent: usedPct,
+                    remainingPercent: remPct,
+                    resetsAt: resetsAt,
+                    resetDate: parseISO(resetsAt)
+                ))
+            }
+        }
+
+        quotas.sort { $0.label < $1.label }
+
+        let planInfo = AntigravityPlanInfo(
+            email: email ?? (fallbackLabel.contains("@") ? fallbackLabel : nil),
+            planName: tierName,
+            availableCredits: nil,
+            monthlyCredits: nil
+        )
+        return (planInfo, quotas)
+    }
+
+    private nonisolated func fetchQuotaGroups(accessToken: String) async -> ([AgyQuotaGroup], String?) {
+        let sess = await MainActor.run { self.cloudSession }
+        let bases = [
+            "https://daily-cloudcode-pa.googleapis.com",
+            "https://cloudcode-pa.googleapis.com"
+        ]
+        let agents = ["antigravity/hub/2.38.0", "antigravity"]
+        var lastErr: String?
+
+        for base in bases {
+            for agent in agents {
+                guard let url = URL(string: "\(base)/v1internal:retrieveUserQuotaSummary") else { continue }
+                var req = URLRequest(url: url, timeoutInterval: 15)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(agent, forHTTPHeaderField: "User-Agent")
+                req.httpBody = "{}".data(using: .utf8)
+
+                do {
+                    let (data, resp) = try await sess.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200..<300).contains(code),
+                       let obj = try? JSONSerialization.jsonObject(with: data) {
+                        let groups = parseQuotaGroups(obj)
+                        if !groups.isEmpty {
+                            return (groups, nil)
+                        }
+                    } else {
+                        lastErr = Self.extractGoogleError(data, code: code)
+                    }
+                } catch {
+                    lastErr = error.localizedDescription
+                }
+            }
+        }
+        return ([], lastErr)
+    }
+
+    private nonisolated func collectQuotaEntries(_ value: Any, ctx: String, out: inout [(String, Double, String?)]) {
+        if let dict = value as? [String: Any] {
+            var here = ctx
+            for k in ["id", "name", "label", "model", "modelGroup", "quotaGroup", "type", "window", "period", "duration"] {
+                if let s = dict[k] as? String, !s.isEmpty {
+                    here += " " + s.lowercased()
+                }
+            }
+            var rem: Double?
+            if let rf = (dict["remainingFraction"] as? NSNumber)?.doubleValue {
+                rem = rf
+            } else if let uf = (dict["usedFraction"] as? NSNumber)?.doubleValue {
+                rem = 1.0 - uf
+            } else if let rp = ((dict["remainingPercent"] ?? dict["remainingPercentage"]) as? NSNumber)?.doubleValue {
+                rem = rp > 1.0 ? rp / 100.0 : rp
+            }
+            if let rem {
+                let reset = (dict["resetTime"] as? String)
+                    ?? (dict["resetsAt"] as? String)
+                    ?? (dict["resetAt"] as? String)
+                out.append((here, min(max(rem, 0.0), 1.0), reset))
+            }
+            for (k, child) in dict {
+                collectQuotaEntries(child, ctx: here + " " + k.lowercased(), out: &out)
+            }
+        } else if let arr = value as? [Any] {
+            for child in arr {
+                collectQuotaEntries(child, ctx: ctx, out: &out)
+            }
+        }
+    }
+
+    private nonisolated func parseQuotaGroups(_ root: Any) -> [AgyQuotaGroup] {
+        var raw: [(String, Double, String?)] = []
+        collectQuotaEntries(root, ctx: "", out: &raw)
+
+        var groups: [AgyQuotaGroup] = []
+        for (ctx, rem, reset) in raw {
+            let isThird = ctx.contains("claude") || ctx.contains("gpt") || ctx.contains("3p") || ctx.contains("third")
+            let groupName: String
+            if isThird {
+                groupName = "Claude and GPT models"
+            } else if ctx.contains("gemini") {
+                groupName = "Gemini Models"
+            } else {
+                continue
+            }
+
+            let windowLabel: String
+            if ctx.contains("weekly") || ctx.contains("week") {
+                windowLabel = "Weekly limit"
+            } else if ctx.contains("5h") || ctx.contains("5_hour") || ctx.contains("five") || ctx.contains("5 hour") || ctx.contains("hour") {
+                windowLabel = "5h limit"
+            } else {
+                continue
+            }
+
+            let idx: Int
+            if let existing = groups.firstIndex(where: { $0.name == groupName }) {
+                idx = existing
+            } else {
+                groups.append(AgyQuotaGroup(name: groupName, windows: []))
+                idx = groups.count - 1
+            }
+            if groups[idx].windows.contains(where: { $0.label == windowLabel }) { continue }
+
+            let remPct = min(max(rem * 100.0, 0.0), 100.0)
+            let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+            groups[idx].windows.append(AgyQuotaWindow(
+                label: windowLabel,
+                usedPercent: usedPct,
+                remainingPercent: remPct,
+                resetsAt: reset,
+                resetDate: parseISO(reset)
+            ))
+        }
+
+        groups.sort { ($0.name.hasPrefix("Gemini") ? 0 : 1) < ($1.name.hasPrefix("Gemini") ? 0 : 1) }
+        for i in groups.indices {
+            groups[i].windows.sort { ($0.label.hasPrefix("Weekly") ? 0 : 1) < ($1.label.hasPrefix("Weekly") ? 0 : 1) }
+        }
+        return groups
+    }
+
+    private nonisolated static func readGcloudAccessToken() -> Result<String, Error> {
+        let candidates = [
+            "/opt/homebrew/bin/gcloud",
+            "/usr/local/bin/gcloud",
+            NSHomeDirectory() + "/google-cloud-sdk/bin/gcloud",
+            "/usr/bin/gcloud"
+        ]
+        guard let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return .failure(NSError(domain: "AntigravityCloud", code: 10, userInfo: [
+                NSLocalizedDescriptionKey: "Không tìm thấy gcloud CLI. Hãy cài Google Cloud SDK hoặc dán OAuth Bearer token thủ công."
+            ]))
+        }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = ["auth", "print-access-token"]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let token = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if p.terminationStatus == 0 && !token.isEmpty {
+                return .success(token)
+            }
+            return .failure(NSError(domain: "AntigravityCloud", code: 11, userInfo: [
+                NSLocalizedDescriptionKey: "gcloud chưa đăng nhập. Hãy chạy `gcloud auth login` rồi thử lại."
+            ]))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Local IDE Discovery
+
+    private struct LocalStatusResult {
+        let plan: AntigravityPlanInfo?
+        let quotas: [AntigravityModelQuota]
+        let conversations: [AntigravityConversationSummary]
+        let mode: String
+    }
+
+    private nonisolated func fetchLocalStatus(manualPort: String?, manualToken: String?) async -> Result<LocalStatusResult, Error> {
+        if let portStr = manualPort, let port = Int(portStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let token = manualToken, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let res = await tryEndpoint(port: port, token: token, mode: "Manual Port/Token") {
+                return .success(res)
+            }
+        }
+
+        let discovered = discoverServers()
+        if discovered.isEmpty {
+            return .failure(NSError(domain: "Antigravity", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Không phát hiện Antigravity đang chạy (Local IDE). Có thể dùng Cloud Mode OAuth hoặc mở Antigravity."
+            ]))
+        }
+
+        for srv in discovered {
+            for port in srv.ports {
+                if let res = await tryEndpoint(port: port, token: srv.csrfToken, mode: "Local IDE") {
+                    return .success(res)
+                }
+            }
+        }
+
+        return .failure(NSError(domain: "Antigravity", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Không kết nối được tới cổng cục bộ của Antigravity."
+        ]))
+    }
+
+    private nonisolated func tryEndpoint(port: Int, token: String, mode: String) async -> LocalStatusResult? {
+        var parsedStatus: (AntigravityPlanInfo?, [AntigravityModelQuota])?
+        for scheme in ["https", "http"] {
+            if let json = try? await callRPC(
+                scheme: scheme,
+                port: port,
+                path: "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                body: #"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#,
+                token: token
+            ), case .success(let pair) = parseStatus(json) {
+                parsedStatus = pair
+                break
+            }
+        }
+
+        var convs: [AntigravityConversationSummary] = []
+        for scheme in ["http", "https"] {
+            if let json = try? await callRPC(
+                scheme: scheme,
+                port: port,
+                path: "/product.v1.ConversationService/ListConversations",
+                body: #"{"pageSize":10,"includeArchived":false}"#,
+                token: token
+            ) {
+                convs = parseConversations(json)
+                if !convs.isEmpty { break }
+            }
+        }
+
+        if let (planInfo, quotas) = parsedStatus {
+            return LocalStatusResult(plan: planInfo, quotas: quotas, conversations: convs, mode: mode)
+        }
+        if !convs.isEmpty {
+            return LocalStatusResult(plan: nil, quotas: [], conversations: convs, mode: "\(mode) (ConversationService)")
+        }
+        return nil
+    }
+
+    private nonisolated func callRPC(scheme: String, port: Int, path: String, body: String, token: String) async throws -> [String: Any] {
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)\(path)") else {
+            throw NSError(domain: "Antigravity", code: 3, userInfo: [NSLocalizedDescriptionKey: "URL không hợp lệ"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        req.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+        req.setValue(token, forHTTPHeaderField: "x-antigravity-csrf-token")
+        req.httpBody = body.data(using: .utf8)
+
+        let sess = await MainActor.run { self.loopbackSession }
+        let (data, resp) = try await sess.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            throw NSError(domain: "Antigravity", code: code, userInfo: [NSLocalizedDescriptionKey: "Antigravity HTTP \(code)"])
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "Antigravity", code: 4, userInfo: [NSLocalizedDescriptionKey: "JSON không hợp lệ"])
+        }
+        return obj
+    }
+
+    private nonisolated func parseConversations(_ json: [String: Any]) -> [AntigravityConversationSummary] {
+        guard let arr = json["conversations"] as? [[String: Any]] else { return [] }
+        var out: [AntigravityConversationSummary] = []
+        for item in arr {
+            let id = (item["id"] as? String) ?? (item["conversationId"] as? String) ?? ""
+            let title = (item["title"] as? String)
+                ?? ((item["state"] as? [String: Any])?["summary"] as? String)
+                ?? "Hội thoại Antigravity"
+            let model = (item["model"] as? String)
+                ?? ((item["metadata"] as? [String: Any])?["model"] as? String)
+            if !id.isEmpty || !title.isEmpty {
+                out.append(AntigravityConversationSummary(id: id.isEmpty ? title : id, title: title, model: model))
+            }
+        }
+        return out
+    }
+
+    private nonisolated func parseStatus(_ json: [String: Any]) -> Result<(AntigravityPlanInfo?, [AntigravityModelQuota]), Error> {
+        let userStatus = (json["userStatus"] as? [String: Any]) ?? json
+        let email = userStatus["email"] as? String
+        let planStatus = userStatus["planStatus"] as? [String: Any]
+        let planInfoDict = planStatus?["planInfo"] as? [String: Any]
+        let planName = (planInfoDict?["planName"] as? String) ?? (planInfoDict?["teamsTier"] as? String)
+        let availCredits = planStatus?["availablePromptCredits"] as? Int
+        let monthlyCredits = (planInfoDict?["monthlyPromptCredits"] as? Int) ?? (planStatus?["monthlyPromptCredits"] as? Int)
+
+        let planInfo: AntigravityPlanInfo? = (email != nil || planName != nil || availCredits != nil)
+            ? AntigravityPlanInfo(email: email, planName: planName, availableCredits: availCredits, monthlyCredits: monthlyCredits)
+            : nil
+
+        let configs = ((userStatus["cascadeModelConfigData"] as? [String: Any])?["clientModelConfigs"] as? [[String: Any]]) ?? []
+        var seen = Set<String>()
+        var quotas: [AntigravityModelQuota] = []
+
+        for item in configs {
+            guard let label = item["label"] as? String,
+                  let qi = item["quotaInfo"] as? [String: Any],
+                  seen.insert(label).inserted
+            else { continue }
+
+            let remFrac = min(max((qi["remainingFraction"] as? Double) ?? 1.0, 0.0), 1.0)
+            let remPct = remFrac * 100.0
+            let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+            let resetsAt = qi["resetTime"] as? String
+            let resetDate = parseISO(resetsAt)
+            quotas.append(AntigravityModelQuota(
+                id: label,
+                label: label,
+                effort: Self.parseEffort(from: label),
+                usedPercent: usedPct,
+                remainingPercent: remPct,
+                resetsAt: resetsAt,
+                resetDate: resetDate
+            ))
+        }
+
+        return .success((planInfo, quotas))
+    }
+
+    nonisolated static func parseEffort(from label: String) -> String {
+        let lower = label.lowercased()
+        if lower.contains("(high)") { return "High" }
+        if lower.contains("(medium)") { return "Medium" }
+        if lower.contains("(low)") { return "Low" }
+        if lower.contains("(minimal)") { return "Minimal" }
+        return "Auto"
+    }
+
+    private nonisolated static func readLatestBrainMetadata() -> (conversationId: String, title: String?, prompt: String?)? {
+        let brainURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
+        guard let dirs = try? FileManager.default.contentsOfDirectory(
+            at: brainURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        let latestDir = dirs
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .max { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da < db
+            }
+
+        guard let dir = latestDir else { return nil }
+        let convId = dir.lastPathComponent
+
+        var title: String?
+        let taskURL = dir.appendingPathComponent("task.md")
+        if let taskText = try? String(contentsOf: taskURL, encoding: .utf8) {
+            if let firstLine = taskText.split(separator: "\n").first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                title = firstLine.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        var prompt: String?
+        let transcriptURL = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        if let raw = try? String(contentsOf: transcriptURL, encoding: .utf8) {
+            for line in raw.split(separator: "\n").reversed() {
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["role"] as? String) == "user" || (obj["type"] as? String) == "user"
+                else { continue }
+                if let content = obj["content"] as? String, !content.isEmpty {
+                    prompt = content
+                    break
+                }
+                if let text = obj["text"] as? String, !text.isEmpty {
+                    prompt = text
+                    break
+                }
+            }
+        }
+
+        return (convId, title, prompt)
+    }
+
+    private nonisolated func parseISO(_ s: String?) -> Date? {
+        guard let s else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    private struct Discovered {
+        let csrfToken: String
+        let ports: [Int]
+    }
+
+    private nonisolated func discoverServers() -> [Discovered] {
+        guard let psOut = runCmd("/bin/ps", ["-ax", "-o", "pid=,command="]) else { return [] }
+        var servers: [Discovered] = []
+
+        for line in psOut.split(separator: "\n") {
+            let s = String(line).trimmingCharacters(in: .whitespaces)
+            guard s.contains("language_server"), s.contains("csrf_token"), s.lowercased().contains("antigravity") else {
+                continue
+            }
+            guard let firstSpace = s.firstIndex(of: " "),
+                  let pid = Int(s[..<firstSpace])
+            else { continue }
+            let cmd = String(s[firstSpace...])
+            guard let token = extractFlag(cmd, "--csrf_token") ?? extractFlag(cmd, "--extension_server_csrf_token") else { continue }
+
+            var ports: [Int] = []
+            if let lsofOut = runCmd("/usr/sbin/lsof", ["-nP", "-a", "-p", "\(pid)", "-iTCP", "-sTCP:LISTEN"]) {
+                for l in lsofOut.split(separator: "\n") {
+                    if let range = l.range(of: "127.0.0.1:") ?? l.range(of: "*:") {
+                        let rest = l[range.upperBound...]
+                        let digits = rest.prefix { $0.isNumber }
+                        if let p = Int(digits), !ports.contains(p) {
+                            ports.append(p)
+                        }
+                    }
+                }
+            }
+            if let ep = extractFlag(cmd, "--extension_server_port").flatMap(Int.init), !ports.contains(ep) {
+                ports.append(ep)
+            }
+            if !ports.isEmpty {
+                servers.append(Discovered(csrfToken: token, ports: ports))
+            }
+        }
+        return servers
+    }
+
+    private nonisolated func extractFlag(_ cmd: String, _ flag: String) -> String? {
+        guard let r = cmd.range(of: flag) else { return nil }
+        var rest = cmd[r.upperBound...]
+        if rest.first == "=" { rest = rest.dropFirst() }
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        return trimmed.split(separator: " ").first.map(String.init)
+    }
+
+    private nonisolated func runCmd(_ path: String, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
+    }
+}
