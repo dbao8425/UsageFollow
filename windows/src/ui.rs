@@ -303,7 +303,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.2 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.7.3 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 
@@ -345,6 +345,7 @@ enum HistoryFilter {
     Claude,
     Antigravity,
     Gemini,
+    ChatGpt,
 }
 
 impl HistoryFilter {
@@ -354,6 +355,7 @@ impl HistoryFilter {
             HistoryFilter::Claude => Some("Claude"),
             HistoryFilter::Antigravity => Some("Antigravity"),
             HistoryFilter::Gemini => Some("Gemini"),
+            HistoryFilter::ChatGpt => Some("ChatGPT"),
         }
     }
 }
@@ -1842,6 +1844,17 @@ impl MainWindow {
             );
         }
 
+        // ChatGPT in unified card (supports 5h, Weekly, 30d / Nd windows)
+        if self.snapshot.chatgpt.signed_in {
+            for w in &self.snapshot.chatgpt.windows {
+                unified_items.push(metric_row(
+                    &format!("ChatGPT · {}", w.label),
+                    w.used_percent,
+                    &w.reset_text,
+                ));
+            }
+        }
+
         for w in &self.snapshot.chatgpt.windows {
             unified_items.push(metric_row(
                 &format!("ChatGPT · {}", w.label),
@@ -3076,6 +3089,12 @@ impl MainWindow {
                         .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::Gemini))),
                     self.history_filter == HistoryFilter::Gemini,
                 ),
+                filter_pill(
+                    Button::new()
+                        .content("ChatGPT")
+                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::ChatGpt))),
+                    self.history_filter == HistoryFilter::ChatGpt,
+                ),
             ));
 
         let device_filter_row = StackPanel::new()
@@ -3584,6 +3603,7 @@ fn provider_color(provider: &str) -> Color {
         "Claude" => Color::rgb(217, 119, 87),
         "Antigravity" => Color::rgb(59, 130, 246),
         "Gemini" => Color::rgb(16, 185, 129),
+        "ChatGPT" => Color::rgb(16, 163, 127),
         _ => Color::rgb(130, 135, 145),
     }
 }
@@ -3772,12 +3792,16 @@ fn event_card(ev: &UsageEvent, own_device_id: &str) -> View {
     );
 
     if let Some(title) = &ev.conversation_title {
-        if !title.trim().is_empty() {
+        let t = title.trim();
+        let is_usage_page = t.eq_ignore_ascii_case("Cách sử dụng")
+            || t.eq_ignore_ascii_case("Usage")
+            || t.eq_ignore_ascii_case("Gemini");
+        if !t.is_empty() && !is_usage_page {
             items.push(
                 TextBlock::new()
-                    .text(&format!("Hội thoại: {title}"))
+                    .text(&format!("💬 Hội thoại: {t}"))
                     .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
+                    .font_weight(FontWeight::SEMI_BOLD)
                     .text_wrapping(TextWrapping::Wrap)
                     .into(),
             );
@@ -3785,11 +3809,13 @@ fn event_card(ev: &UsageEvent, own_device_id: &str) -> View {
     }
 
     if let Some(prompt) = &ev.prompt_content {
-        if !prompt.trim().is_empty() {
+        let p = prompt.trim();
+        if !p.is_empty() {
             items.push(
                 TextBlock::new()
-                    .text(&format!("Prompt: {prompt}"))
+                    .text(&format!("▸ Prompt: {p}"))
                     .font_size(11.5)
+                    .foreground(Color::rgb(130, 135, 145))
                     .text_wrapping(TextWrapping::Wrap)
                     .into(),
             );

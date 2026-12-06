@@ -12,6 +12,7 @@ private enum TickerProvider: String, CaseIterable {
 private struct ProviderUsageSnapshot {
     var used5h: Double?
     var used7d: Double?
+    var longTag: String = "1w"
 }
 
 private struct TickerEvent {
@@ -27,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     lazy var claudeService = UsageService(db: db)
     lazy var agyService = AntigravityService(db: db)
     lazy var geminiService = GeminiService(db: db)
-    lazy var chatgptService = ChatGptService()
+    lazy var chatgptService = ChatGptService(db: db)
     lazy var updaterService = UpdaterService(db: db)
     lazy var syncService = SyncService(db: db)
     lazy var notificationService = NotificationService(db: db)
@@ -239,9 +240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return ProviderUsageSnapshot(used5h: u5, used7d: u7)
         case .chatgpt:
             guard chatgptService.signedIn else { return ProviderUsageSnapshot(used5h: nil, used7d: nil) }
-            let u5 = chatgptService.fiveHourWindow?.usedPercent ?? chatgptService.maxUsedPercent
-            let u7 = chatgptService.weeklyWindow?.usedPercent
-            return ProviderUsageSnapshot(used5h: u5, used7d: u7)
+            let u5 = chatgptService.fiveHourWindow?.usedPercent
+            let uLong = chatgptService.longWindow?.usedPercent
+            let tag = chatgptService.longWindowShortTag
+            return ProviderUsageSnapshot(used5h: u5, used7d: uLong, longTag: tag)
         }
     }
 
@@ -272,10 +274,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Update baseline values (only overwrite with non-nil readings)
             if let u5 = cur.used5h { prev.used5h = u5 }
             if let u7 = cur.used7d { prev.used7d = u7 }
+            prev.longTag = cur.longTag
             lastSnapshots[provider] = prev
 
             guard d5 != nil || d7 != nil else { continue }
 
+            let longTag = prev.longTag
             let rem5 = prev.used5h.map { max(0.0, min(100.0, 100.0 - $0)) }
             let rem7 = prev.used7d.map { max(0.0, min(100.0, 100.0 - $0)) }
 
@@ -292,11 +296,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             } else if let delta7 = d7, let new7 = cur.used7d {
                 let isReset = (new7 <= 0.05 && delta7 < 0) || (delta7 <= -15.0)
                 if isReset {
-                    step1 = "Reset! (1w)"
+                    step1 = "Reset! (\(longTag))"
                 } else if delta7 > 0 {
-                    step1 = "-\(compactPct(delta7)) (1w)"
+                    step1 = "-\(compactPct(delta7)) (\(longTag))"
                 } else {
-                    step1 = "+\(compactPct(abs(delta7))) (1w)"
+                    step1 = "+\(compactPct(abs(delta7))) (\(longTag))"
                 }
             } else {
                 continue
@@ -306,12 +310,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let step3: String?
             if let r5 = rem5, let r7 = rem7 {
                 step2 = "còn \(compactPct(r5)) (5h)"
-                step3 = "còn \(compactPct(r7)) (1w)"
+                step3 = "còn \(compactPct(r7)) (\(longTag))"
             } else if let r5 = rem5 {
                 step2 = "còn \(compactPct(r5)) (5h)"
                 step3 = nil
             } else if let r7 = rem7 {
-                step2 = "còn \(compactPct(r7)) (1w)"
+                step2 = "còn \(compactPct(r7)) (\(longTag))"
                 step3 = nil
             } else {
                 step2 = nil

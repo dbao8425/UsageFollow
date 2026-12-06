@@ -439,8 +439,9 @@ impl GeminiService {
         };
 
         let scope_trimmed = scope.trim();
-        let is_sync_heartbeat = scope_trimmed.eq_ignore_ascii_case("Sync") && !limit_hit;
-        let is_usage_sync = scope_trimmed.eq_ignore_ascii_case("UsageSync");
+        let is_sync_heartbeat = (scope_trimmed.eq_ignore_ascii_case("Sync")
+            || scope_trimmed.eq_ignore_ascii_case("UsageSync"))
+            && !limit_hit;
 
         let prev_5h_state = self
             .state
@@ -453,19 +454,7 @@ impl GeminiService {
                     .and_then(|a| a.five_hour_percent)
             });
 
-        let usage_delta_significant = match (prev_5h_state, five_hour_percent) {
-            (Some(prev), Some(cur)) => ((cur - prev) * 100.0).round().abs() / 100.0 >= 0.05,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-
-        let should_record_event = if is_sync_heartbeat {
-            false
-        } else if is_usage_sync {
-            limit_hit || usage_delta_significant
-        } else {
-            true
-        };
+        let should_record_event = !is_sync_heartbeat;
 
         if let Ok(db) = self.db.lock() {
             let _ = db.upsert_account(&AccountRecord {
@@ -488,7 +477,7 @@ impl GeminiService {
                 } else {
                     ((count_5h_db + 1) as f64).min(99.0)
                 };
-                if !is_usage_sync && ((new_p - old_p) * 100.0).round().abs() / 100.0 < 0.05 {
+                if ((new_p - old_p) * 100.0).round().abs() / 100.0 < 0.05 {
                     old_p = (new_p - 0.05).max(0.0);
                     if ((new_p - old_p) * 100.0).round().abs() / 100.0 < 0.05 {
                         new_p = (old_p + 0.05).min(100.0);

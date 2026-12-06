@@ -4,6 +4,25 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.3] - 2026-12-06
+
+### Added
+- **ChatGPT SQLite Event Logging, History Filter & 30-Day Window Support (macOS & Windows)**:
+  - Ghi nhận tự động các biến động hạn mức ChatGPT (`>= 0.05%`) vào SQLite `usage_events`, bổ sung bộ lọc **ChatGPT** trong tab Lịch sử.
+  - Hỗ trợ đầy đủ cửa sổ **30 ngày (`30d limit`)** của gói ChatGPT Free (và tổng quát `Nd limit`) trên Tổng quan, tab ChatGPT và macOS menu bar dark-pill ticker (`(30d)` / `(1w)`).
+- **Clear Conversation vs Prompt Separation**:
+  - Phân tách trực quan `💬 Hội thoại:` và `▸ Prompt:` trên thẻ sự kiện trong tab Lịch sử (cả macOS & Windows).
+
+### Fixed
+- **Antigravity 2.0 Hook & Quota Display (macOS)**:
+  - Nâng cấp hook đăng ký thêm `UserPromptSubmit` và đọc `transcript_path` để lấy chính xác `model`, `effort`, tiêu đề hội thoại và nội dung prompt; định tuyến qua `agyService.ingestHookEvent(...)` loại bỏ dòng rỗng `0.0 -> 0.0`.
+  - Khôi phục thứ tự ưu tiên endpoint quota (`cloudcode-pa.googleapis.com` → `daily-cloudcode-pa.googleapis.com` → `sandbox`), hỗ trợ `projectId`, cả camelCase/snake_case và hiển thị `quotaNote` chẩn đoán rõ ràng.
+- **Gemini Chrome Extension Silent Sync (`extension/` v2.7.3)**:
+  - Quét ngầm `/usage` bằng hidden `0x0` same-origin `<iframe>` bên trong tab Gemini đang mở — không còn tự bật tab mới trên thanh tab Chrome.
+  - Chặn tiêu đề giả `"Cách sử dụng"` / `"Usage"` / `"Gemini"` và chuyển `UsageSync` sang sync-only để không tạo dòng lịch sử `0.0 -> 0.0`.
+
+---
+
 ## [2.7.2] - 2026-12-06
 
 ### Fixed

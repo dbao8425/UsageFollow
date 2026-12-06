@@ -3,6 +3,7 @@
 //! tokens are kept DPAPI-encrypted via `storage`, and the 5h / weekly windows are read from
 //! the ChatGPT backend usage endpoint.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
@@ -15,7 +16,9 @@ use base64::Engine;
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 
+use crate::db::{AccountRecord, NewUsageEvent, UsageDatabase};
 use crate::storage;
+use crate::surface;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const ISSUER: &str = "https://auth.openai.com";
@@ -51,6 +54,8 @@ pub struct ChatGptState {
 #[derive(Clone)]
 pub struct ChatGptService {
     pub state: Arc<Mutex<ChatGptState>>,
+    db: Arc<Mutex<UsageDatabase>>,
+    last_window_percents: Arc<Mutex<HashMap<String, f64>>>,
     refresh_lock: Arc<Mutex<()>>,
     on_update: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
 }
@@ -368,6 +373,8 @@ fn window_label(secs: i64) -> String {
     match secs {
         s if (17_000..=19_000).contains(&s) => "5h limit".to_string(),
         s if (600_000..=610_000).contains(&s) => "Weekly limit".to_string(),
+        s if (2_400_000..=2_700_000).contains(&s) => "30d limit".to_string(),
+        s if s >= 86_400 && s % 86_400 == 0 => format!("{}d limit", s / 86_400),
         s if s > 0 && s % 3600 == 0 => format!("{}h limit", s / 3600),
         _ => "Limit".to_string(),
     }
@@ -441,12 +448,12 @@ fn fetch_usage() -> Result<(Option<String>, Vec<ChatGptWindow>), String> {
         let raw: String = json.to_string().chars().take(250).collect();
         return Err(format!("Usage ChatGPT không có cửa sổ giới hạn nhận diện được: {raw}"));
     }
-    windows.sort_by_key(|w| if w.label.starts_with("Weekly") { 0 } else { 1 });
+    windows.sort_by_key(|w| if !w.label.starts_with("5h") { 0 } else { 1 });
     Ok((plan, windows))
 }
 
 impl ChatGptService {
-    pub fn new() -> Self {
+    pub fn new(db: Arc<Mutex<UsageDatabase>>) -> Self {
         let signed_in = storage::get_secret(K_REFRESH).is_some();
         Self {
             state: Arc::new(Mutex::new(ChatGptState {
@@ -458,6 +465,8 @@ impl ChatGptService {
                 windows: Vec::new(),
                 last_updated: None,
             })),
+            db,
+            last_window_percents: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Arc::new(Mutex::new(())),
             on_update: Arc::new(Mutex::new(None)),
         }
@@ -479,10 +488,24 @@ impl ChatGptService {
 
     pub fn login(&self) -> Result<(), String> {
         login_via_browser()?;
+        let email = storage::get_secret(K_EMAIL);
         if let Ok(mut st) = self.state.lock() {
             st.signed_in = true;
             st.error = None;
-            st.email = storage::get_secret(K_EMAIL);
+            st.email = email.clone();
+        }
+        if let Ok(db) = self.db.lock() {
+            let acct_id = format!("chatgpt:{}", email.as_deref().unwrap_or("default"));
+            let acct_label = email.clone().unwrap_or_else(|| "ChatGPT".to_string());
+            let _ = db.upsert_account(&AccountRecord {
+                id: acct_id,
+                provider: "ChatGPT".to_string(),
+                label: acct_label,
+                email,
+                org_id: None,
+                enabled: true,
+                created_at: Local::now().to_rfc3339(),
+            });
         }
         Ok(())
     }
@@ -490,6 +513,9 @@ impl ChatGptService {
     pub fn logout(&self) {
         for k in [K_ACCESS, K_REFRESH, K_EXPIRY, K_ACCOUNT, K_EMAIL] {
             storage::delete_secret(k);
+        }
+        if let Ok(mut prev) = self.last_window_percents.lock() {
+            prev.clear();
         }
         if let Ok(mut st) = self.state.lock() {
             st.signed_in = false;
@@ -515,18 +541,70 @@ impl ChatGptService {
             st.loading = true;
         }
         let res = fetch_usage();
+        let mut recorded_inputs: Option<(Option<String>, Option<String>, Vec<ChatGptWindow>)> = None;
         if let Ok(mut st) = self.state.lock() {
             st.loading = false;
             st.signed_in = true;
             st.email = storage::get_secret(K_EMAIL).or(st.email.clone());
             match res {
                 Ok((plan, windows)) => {
-                    st.plan = plan;
-                    st.windows = windows;
+                    st.plan = plan.clone();
+                    st.windows = windows.clone();
                     st.error = None;
                     st.last_updated = Some(Local::now());
+                    recorded_inputs = Some((st.email.clone(), plan, windows));
                 }
                 Err(e) => st.error = Some(e),
+            }
+        }
+
+        if let Some((email, plan, windows)) = recorded_inputs {
+            let acct_id = format!("chatgpt:{}", email.as_deref().unwrap_or("default"));
+            let acct_label = email.clone().unwrap_or_else(|| "ChatGPT".to_string());
+            let model_name = plan
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format!("ChatGPT ({p})"))
+                .unwrap_or_else(|| "ChatGPT".to_string());
+
+            if let Ok(db) = self.db.lock() {
+                let _ = db.upsert_account(&AccountRecord {
+                    id: acct_id.clone(),
+                    provider: "ChatGPT".to_string(),
+                    label: acct_label.clone(),
+                    email: email.clone(),
+                    org_id: None,
+                    enabled: true,
+                    created_at: Local::now().to_rfc3339(),
+                });
+
+                if let Ok(mut prev_map) = self.last_window_percents.lock() {
+                    let surf = surface::detect_surface("ChatGPT");
+                    for w in &windows {
+                        if let Some(&prev) = prev_map.get(&w.label) {
+                            if ((w.used_percent - prev) * 100.0).round().abs() >= 5.0 {
+                                let _ = db.record_event(NewUsageEvent {
+                                    provider: "ChatGPT".to_string(),
+                                    account_id: acct_id.clone(),
+                                    account_label: acct_label.clone(),
+                                    model: model_name.clone(),
+                                    effort: "Standard".to_string(),
+                                    scope: w.label.clone(),
+                                    conversation_id: None,
+                                    conversation_title: None,
+                                    prompt_content: None,
+                                    surface: surf.clone(),
+                                    old_percent: prev,
+                                    new_percent: w.used_percent,
+                                    resets_at: (!w.reset_text.trim().is_empty())
+                                        .then(|| w.reset_text.clone()),
+                                });
+                            }
+                        }
+                        prev_map.insert(w.label.clone(), w.used_percent);
+                    }
+                }
             }
         }
     }

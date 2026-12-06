@@ -36,7 +36,7 @@ fn main() {
     let claude_svc = UsageService::new(Arc::clone(&db));
     let agy_svc = AntigravityService::new(Arc::clone(&db));
     let gemini_svc = GeminiService::new(Arc::clone(&db));
-    let chatgpt_svc = ChatGptService::new();
+    let chatgpt_svc = ChatGptService::new(Arc::clone(&db));
     let updater_svc = UpdaterService::new(Arc::clone(&db));
     let sync_svc = SyncService::new(Arc::clone(&db));
     let notify_svc = NotificationService::new(Arc::clone(&db));

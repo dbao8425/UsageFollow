@@ -37,6 +37,8 @@ final class ChatGptService: ObservableObject {
     private static let kAccount = "chatgpt:account_id"
     private static let kEmail = "chatgpt:email"
 
+    private let db: UsageDatabase
+    private var lastWindowPercents: [String: Double] = [:]
     private var timer: Timer?
 
     var fiveHourWindow: ChatGptWindow? {
@@ -47,11 +49,25 @@ final class ChatGptService: ObservableObject {
         windows.first { $0.label.lowercased().contains("weekly") }
     }
 
+    var longWindow: ChatGptWindow? {
+        windows.first { !$0.label.lowercased().contains("5h") }
+    }
+
+    var longWindowShortTag: String {
+        guard let label = longWindow?.label.lowercased() else { return "1w" }
+        if label.contains("weekly") { return "1w" }
+        if let first = label.split(separator: " ").first, first.hasSuffix("d") {
+            return String(first)
+        }
+        return "1w"
+    }
+
     var maxUsedPercent: Double? {
         windows.map(\.usedPercent).max()
     }
 
-    init() {
+    init(db: UsageDatabase) {
+        self.db = db
         signedIn = (Keychain.get(Self.kRefresh) != nil || Keychain.get(Self.kAccess) != nil)
         email = Keychain.get(Self.kEmail)
     }
@@ -103,6 +119,7 @@ final class ChatGptService: ObservableObject {
         email = nil
         error = nil
         lastUpdated = nil
+        lastWindowPercents.removeAll()
     }
 
     func refresh() {
@@ -123,6 +140,42 @@ final class ChatGptService: ObservableObject {
                 self.email = Keychain.get(Self.kEmail) ?? self.email
                 switch result {
                 case .success(let (plan, wins)):
+                    let acctId = "chatgpt:\(self.email?.lowercased() ?? "default")"
+                    let acctLabel = self.email ?? "ChatGPT"
+                    self.db.upsertAccount(AccountRecord(
+                        id: acctId,
+                        provider: "ChatGPT",
+                        label: acctLabel,
+                        email: self.email,
+                        orgId: nil,
+                        enabled: true,
+                        createdAt: ISO8601DateFormatter().string(from: Date())
+                    ))
+
+                    let modelName = plan.flatMap { $0.isEmpty ? nil : "ChatGPT (\($0.uppercased()))" } ?? "ChatGPT"
+                    let surface = SurfaceDetector.detectSurface(for: "ChatGPT")
+                    for w in wins {
+                        if let prev = self.lastWindowPercents[w.label],
+                           abs(round2(w.usedPercent - prev)) >= 0.05 {
+                            self.db.recordEvent(NewUsageEvent(
+                                provider: "ChatGPT",
+                                accountId: acctId,
+                                accountLabel: acctLabel,
+                                model: modelName,
+                                effort: "Standard",
+                                scope: w.label,
+                                conversationId: nil,
+                                conversationTitle: nil,
+                                promptContent: nil,
+                                surface: surface,
+                                oldPercent: prev,
+                                newPercent: w.usedPercent,
+                                resetsAt: w.resetText.isEmpty ? nil : w.resetText
+                            ))
+                        }
+                        self.lastWindowPercents[w.label] = w.usedPercent
+                    }
+
                     self.plan = plan
                     self.windows = wins
                     self.error = nil
@@ -430,7 +483,9 @@ final class ChatGptService: ObservableObject {
         switch secs {
         case 17_000...19_000: return "5h limit"
         case 600_000...610_000: return "Weekly limit"
+        case 2_400_000...2_700_000: return "30d limit"
         default:
+            if secs >= 86_400 && secs % 86_400 == 0 { return "\(secs / 86_400)d limit" }
             if secs > 0 && secs % 3600 == 0 { return "\(secs / 3600)h limit" }
             return "Limit"
         }
@@ -508,9 +563,14 @@ final class ChatGptService: ObservableObject {
                 return .failure(SimpleError(message: "Usage ChatGPT không có cửa sổ giới hạn nhận diện được."))
             }
             windows.sort { a, b in
-                let aW = a.label.hasPrefix("Weekly") ? 0 : 1
-                let bW = b.label.hasPrefix("Weekly") ? 0 : 1
-                return aW < bW
+                let rank: (ChatGptWindow) -> Int = { w in
+                    let l = w.label.lowercased()
+                    if l.contains("5h") { return 0 }
+                    if l.contains("weekly") { return 1 }
+                    if l.contains("30d") { return 2 }
+                    return 3
+                }
+                return rank(a) < rank(b)
             }
             return .success((plan, windows))
         }

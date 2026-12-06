@@ -152,8 +152,69 @@
   }
 
   // =========================================================================
-  // Silent /usage Sync via background.js (fetch first, auto-closing bg tab fallback)
+  // Silent /usage Sync via same-origin hidden <iframe> (zero visible tab popups)
   // =========================================================================
+  const HIDDEN_IFRAME_ID = "uf-hidden-usage-frame";
+  let hiddenIframeTimer = null;
+
+  function removeHiddenUsageIframe() {
+    if (hiddenIframeTimer) {
+      clearTimeout(hiddenIframeTimer);
+      hiddenIframeTimer = null;
+    }
+    const existing = document.getElementById(HIDDEN_IFRAME_ID);
+    if (existing) existing.remove();
+  }
+
+  function runHiddenUsageIframeSync(authUserIndex = null) {
+    if (isUsagePath() || !isTopWindow) return false;
+    removeHiddenUsageIframe();
+    try {
+      const idx =
+        authUserIndex !== null && authUserIndex !== undefined && String(authUserIndex).trim() !== ""
+          ? String(authUserIndex).trim()
+          : extractAuthUserIndex();
+      const src =
+        idx !== null
+          ? `https://gemini.google.com/u/${encodeURIComponent(idx)}/usage?uf_bg=1`
+          : "https://gemini.google.com/usage?uf_bg=1";
+      const iframe = document.createElement("iframe");
+      iframe.id = HIDDEN_IFRAME_ID;
+      iframe.src = src;
+      iframe.tabIndex = -1;
+      iframe.setAttribute("aria-hidden", "true");
+      iframe.style.cssText =
+        "position:fixed;width:0;height:0;opacity:0;pointer-events:none;border:0;left:-9999px;top:-9999px;";
+      (document.body || document.documentElement).appendChild(iframe);
+      hiddenIframeTimer = setTimeout(removeHiddenUsageIframe, 12_000);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.origin !== "https://gemini.google.com") return;
+    if (event.data && event.data.type === "UF_REAL_USAGE_SYNCED") {
+      removeHiddenUsageIframe();
+    }
+  });
+
+  try {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (msg && msg.type === "UF_SYNC_USAGE_IFRAME") {
+        if (isUsagePath()) {
+          sendResponse({ ok: false, reason: "on_usage_page" });
+          return false;
+        }
+        const ok = runHiddenUsageIframeSync(msg.authUserIndex ?? null);
+        sendResponse({ ok, method: "hidden_iframe" });
+        return false;
+      }
+      return false;
+    });
+  } catch (_) {}
+
   function triggerBackgroundUsageSync(force = false) {
     if (isUsagePath()) return;
     try {
@@ -161,7 +222,8 @@
         type: "GEMINI_TRIGGER_USAGE_SYNC",
         force,
         authUserIndex: extractAuthUserIndex(),
-        accountEmail: extractGoogleEmail()
+        accountEmail: extractGoogleEmail(),
+        allowTabFallback: false
       });
     } catch (_) {}
   }
@@ -205,19 +267,45 @@
     return { model, effort };
   }
 
+  function isJunkConversationTitle(title) {
+    if (!title || typeof title !== "string") return true;
+    const cleaned = title.replace(/\s+/g, " ").trim();
+    if (!cleaned) return true;
+    return /^(?:google\s+)?gemini$|^cách sử dụng$|^mức sử dụng$|^hạn mức$|^usage(?:\s+limit)?$|^google one$/i.test(
+      cleaned
+    );
+  }
+
   function extractConversationMeta() {
+    if (isUsagePath()) {
+      return { conversationId: null, conversationTitle: null };
+    }
     const match = location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/);
     const conversationId = match ? match[1] : null;
 
     let title = "";
-    const activeConv = document.querySelector(
-      '[data-test-id="conversation"].selected, .conversation.selected, a[aria-current="page"]'
-    );
-    if (activeConv && activeConv.innerText) {
-      title = activeConv.innerText.replace(/\s+/g, " ").trim();
+    const titleSelectors = [
+      '[data-test-id="conversation"].selected',
+      ".conversation.selected",
+      'a[aria-current="page"]',
+      '[data-test-id="conversation-title"]',
+      ".conversation-title"
+    ];
+    for (const sel of titleSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.innerText) {
+        const candidate = el.innerText.replace(/\s+/g, " ").trim();
+        if (!isJunkConversationTitle(candidate)) {
+          title = candidate;
+          break;
+        }
+      }
     }
-    if (!title && document.title && !/^Gemini$/i.test(document.title.trim())) {
-      title = document.title.replace(/\s*-\s*Gemini\s*$/i, "").trim();
+    if (!title && document.title) {
+      const candidate = document.title.replace(/\s*[-–|]\s*(?:Google\s+)?Gemini\s*$/i, "").trim();
+      if (!isJunkConversationTitle(candidate)) {
+        title = candidate;
+      }
     }
     return { conversationId, conversationTitle: title || null };
   }
@@ -314,6 +402,7 @@
   }
 
   function sendHeartbeat() {
+    if (isUsagePath()) return;
     const meta = collectPageMeta();
     try {
       chrome.runtime.sendMessage({

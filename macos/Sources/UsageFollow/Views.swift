@@ -25,6 +25,7 @@ enum HistoryFilter: String, CaseIterable, Hashable {
     case claude = "Claude"
     case antigravity = "Antigravity"
     case gemini = "Gemini"
+    case chatgpt = "ChatGPT"
 
     var providerQuery: String? {
         self == .all ? nil : rawValue
@@ -331,18 +332,30 @@ private struct UsageEventCard: View {
                 }
             }
 
-            if let title = event.conversationTitle, !title.isEmpty {
-                Text(title)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+            if let rawTitle = event.conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTitle.isEmpty,
+               rawTitle.caseInsensitiveCompare("Cách sử dụng") != .orderedSame {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("💬 Hội thoại:")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(rawTitle)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
             }
 
-            if let prompt = event.promptContent, !prompt.isEmpty {
-                Text(prompt)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+            if let prompt = event.promptContent?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("▸ Prompt:")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.tertiary)
+                    Text(prompt)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
         }
         .padding(8)
@@ -954,8 +967,9 @@ struct PopoverView: View {
                         ?? chatgptService.maxUsedPercent.map { "\(fmt2($0))%" }
                         ?? "--",
                     primaryColor: (chatgptService.fiveHourWindow?.usedPercent ?? chatgptService.maxUsedPercent).map(usageColor) ?? .secondary,
-                    subtitle: chatgptService.weeklyWindow.map { "Tuần: \(fmt2($0.usedPercent))%" }
-                        ?? (chatgptService.signedIn ? "Đang tải..." : "Chưa đăng nhập"),
+                    subtitle: chatgptService.longWindow.map {
+                        "\(chatgptService.longWindowShortTag == "1w" ? "Tuần" : chatgptService.longWindowShortTag): \(fmt2($0.usedPercent))%"
+                    } ?? (chatgptService.signedIn ? (chatgptService.windows.isEmpty ? "Đang tải..." : "5h limit") : "Chưa đăng nhập"),
                     footer: chatgptService.email ?? chatgptService.plan ?? "OAuth Codex"
                 ) {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -1417,13 +1431,23 @@ struct PopoverView: View {
                 )
             }
 
-            if agyService.quotaGroups.isEmpty && agyService.models.isEmpty,
+            if agyService.quotaGroups.isEmpty,
                let note = agyService.quotaNote, !note.isEmpty {
-                Text(note).font(.caption2).foregroundStyle(.secondary)
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
             }
 
             if let e = agyService.error {
-                Text(e).font(.caption2).foregroundStyle(.red)
+                Text(e)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
             }
 
             if !compact {

@@ -78,6 +78,14 @@ final class AntigravityService: ObservableObject {
     private var lastModelPercents: [String: Double] = [:]
     private var runtimeAddr: String?
     private var runtimeToken: String?
+    private var lastHookModel: String?
+    private var lastHookEffort: String?
+    private var lastHookConvId: String?
+    private var lastHookTitle: String?
+    private var lastHookPrompt: String?
+    private var lastHookAt: Date?
+    private var lastRecordedPromptSig: String?
+    private var lastRecordedPromptAt: Date?
     private var timer: Timer?
     private let tlsDelegate = LoopbackTLSDelegate()
     private lazy var loopbackSession: URLSession = {
@@ -140,7 +148,7 @@ final class AntigravityService: ObservableObject {
             let scriptBody = """
             #!/bin/zsh
             /usr/bin/python3 - <<'PY' 2>/dev/null || true
-            import json, os, sys, urllib.request
+            import json, os, re, sys, urllib.request
 
             raw = sys.stdin.read().strip()
             hook = {}
@@ -150,13 +158,87 @@ final class AntigravityService: ObservableObject {
                 except Exception:
                     hook = {}
 
+            event_name = (hook.get("hookEventName") or hook.get("event") or "Stop").strip()
+            conv_id = hook.get("conversationId") or hook.get("conversation_id") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None
+            conv_title = hook.get("conversationTitle") or hook.get("conversation_title") or hook.get("title") or None
+            prompt = hook.get("prompt") or hook.get("user_prompt") or hook.get("message") or hook.get("lastUserInput") or None
+            raw_model = hook.get("modelName") or hook.get("model") or hook.get("model_name") or None
+            effort = hook.get("effort") or None
+
+            def split_model_effort(m_str, cur_eff):
+                if not m_str or not isinstance(m_str, str):
+                    return m_str, cur_eff
+                s = m_str.strip()
+                m = re.match(r"^(.*?)\\s*\\((High|Medium|Low|Extra High|Max|Minimal|Fast|Thinking|Auto|Standard)\\)\\s*$", s, re.I)
+                if m:
+                    return m.group(1).strip(), (cur_eff or m.group(2).strip())
+                return s, cur_eff
+
+            tpath = hook.get("transcript_path") or hook.get("transcriptPath")
+            if tpath and os.path.isfile(tpath):
+                try:
+                    with open(tpath, "r", encoding="utf-8", errors="ignore") as f:
+                        lines = f.readlines()[-120:]
+                    for line in reversed(lines):
+                        line = line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if not conv_title:
+                            t = obj.get("conversationTitle") or obj.get("title") or obj.get("customTitle")
+                            if isinstance(t, str) and t.strip():
+                                conv_title = t.strip()
+                        if not raw_model:
+                            for mk in ("model", "modelName", "model_name"):
+                                v = obj.get(mk)
+                                if isinstance(v, str) and v.strip():
+                                    raw_model = v.strip()
+                                    break
+                            if not raw_model and isinstance(obj.get("settings"), dict):
+                                v = obj["settings"].get("model") or obj["settings"].get("modelName")
+                                if isinstance(v, str) and v.strip():
+                                    raw_model = v.strip()
+                            if not raw_model and isinstance(obj.get("message"), dict):
+                                v = obj["message"].get("model")
+                                if isinstance(v, str) and v.strip():
+                                    raw_model = v.strip()
+                        if not effort:
+                            for ek in ("effort", "thinkingEffort", "thinking_effort"):
+                                v = obj.get(ek)
+                                if isinstance(v, str) and v.strip():
+                                    effort = v.strip()
+                                    break
+                            if not effort and isinstance(obj.get("settings"), dict):
+                                v = obj["settings"].get("effort") or obj["settings"].get("thinkingEffort")
+                                if isinstance(v, str) and v.strip():
+                                    effort = v.strip()
+                        if not prompt:
+                            role = (obj.get("role") or obj.get("type") or "").lower()
+                            if role in ("user", "human"):
+                                c = obj.get("content") or obj.get("text") or obj.get("prompt")
+                                if isinstance(c, str) and c.strip():
+                                    prompt = c.strip()
+                                elif isinstance(obj.get("message"), dict):
+                                    mc = obj["message"].get("content")
+                                    if isinstance(mc, str) and mc.strip():
+                                        prompt = mc.strip()
+                        if raw_model and prompt and conv_title:
+                            break
+                except Exception:
+                    pass
+
+            model_clean, effort_clean = split_model_effort(raw_model, effort)
             payload = {
                 "provider": "Antigravity",
-                "model": hook.get("modelName") or "Antigravity Auto",
-                "effort": "Auto",
-                "scope": hook.get("hookEventName") or "Stop",
-                "conversation_id": hook.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None,
-                "prompt_content": hook.get("lastUserInput") or None,
+                "model": model_clean or "Antigravity Auto",
+                "effort": effort_clean or "Auto",
+                "scope": event_name,
+                "conversation_id": conv_id,
+                "conversation_title": conv_title,
+                "prompt_content": prompt,
                 "surface": "Desktop App (Antigravity 2.0)",
                 "antigravity_ls_address": os.environ.get("ANTIGRAVITY_LS_ADDRESS") or None,
                 "antigravity_csrf_token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or None,
@@ -187,18 +269,93 @@ final class AntigravityService: ObservableObject {
             let hookItem: [String: Any] = ["type": "command", "command": cmd, "timeout": 5]
             root["usage-follow-bridge"] = [
                 "SessionStart": [hookItem],
+                "UserPromptSubmit": [hookItem],
                 "Stop": [hookItem]
             ]
             let pretty = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
             try pretty.write(to: hooksURL, options: .atomic)
 
             hookInstalled = true
-            hookNotice = "Đã cài Hook Antigravity 2.0 (~/.gemini/config/hooks.json). Khởi động lại Antigravity để kích hoạt."
+            hookNotice = "Đã cài Hook Antigravity 2.0 (UserPromptSubmit + SessionStart + Stop). Khởi động lại Antigravity để kích hoạt."
             error = nil
         } catch {
             hookNotice = nil
             self.error = "Không cài được Hook Antigravity 2.0: \(error.localizedDescription)"
         }
+    }
+
+    func ingestHookEvent(
+        model: String?,
+        effort: String?,
+        scope: String?,
+        conversationId: String?,
+        conversationTitle: String?,
+        promptContent: String?,
+        surface: String?,
+        lsAddress: String?,
+        csrfToken: String?
+    ) {
+        if let addr = lsAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty,
+           let tok = csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            setRuntimeEndpoint(address: addr, csrfToken: tok)
+        }
+
+        let rawModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let modelClean = (!rawModel.isEmpty && rawModel != "Antigravity Auto") ? rawModel : (lastHookModel ?? (rawModel.isEmpty ? "Antigravity" : rawModel))
+        let rawEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effortClean = (!rawEffort.isEmpty && rawEffort != "Auto") ? rawEffort : Self.parseEffort(from: modelClean)
+        let scopeClean = scope?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Stop"
+        let convId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let convTitle = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = promptContent?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSurface = (surface?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Antigravity IDE"
+
+        // Cache latest hook metadata for ~5 minutes so quota delta events get exact model/prompt/title
+        if !modelClean.isEmpty && modelClean != "Antigravity" { lastHookModel = modelClean }
+        if !effortClean.isEmpty && effortClean != "Auto" { lastHookEffort = effortClean }
+        if let c = convId, !c.isEmpty { lastHookConvId = c }
+        if let t = convTitle, !t.isEmpty { lastHookTitle = t }
+        if let p = prompt, !p.isEmpty { lastHookPrompt = p }
+        lastHookAt = Date()
+
+        // Skip noisy empty SessionStart/Stop rows when there is no prompt content
+        let hasPrompt = (prompt?.isEmpty == false)
+        let isPromptSubmit = scopeClean.caseInsensitiveCompare("UserPromptSubmit") == .orderedSame
+        if hasPrompt || isPromptSubmit {
+            let sig = "\(convId ?? "")|\(prompt ?? "")"
+            let recentlyLogged = (sig == lastRecordedPromptSig)
+                && (lastRecordedPromptAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
+            if !recentlyLogged {
+                lastRecordedPromptSig = sig
+                lastRecordedPromptAt = Date()
+                let curPct = maxUsedPercent ?? 0.0
+                let acctId = plan?.email.map { "agy:\($0.lowercased())" } ?? "agy:hook"
+                let acctLabel = plan?.email ?? "Antigravity"
+                db.recordEvent(
+                    NewUsageEvent(
+                        provider: "Antigravity",
+                        accountId: acctId,
+                        accountLabel: acctLabel,
+                        model: modelClean,
+                        effort: effortClean,
+                        scope: "AGY · \(scopeClean)",
+                        conversationId: (convId?.isEmpty == false) ? convId : lastHookConvId,
+                        conversationTitle: (convTitle?.isEmpty == false) ? convTitle : lastHookTitle,
+                        promptContent: hasPrompt ? prompt : nil,
+                        surface: resolvedSurface,
+                        oldPercent: curPct,
+                        newPercent: curPct,
+                        resetsAt: nil
+                    ),
+                    allowZeroDelta: true
+                )
+                turnCount5h = db.countProviderEvents(provider: "Antigravity", hours: 5)
+                turnCount7d = db.countProviderEvents(provider: "Antigravity", hours: 168)
+            }
+        }
+
+        // Immediately refresh quota (triggers menu bar pill ticker if % changed)
+        refresh()
     }
 
     var maxUsedPercent: Double? {
@@ -367,15 +524,16 @@ final class AntigravityService: ObservableObject {
 
         let allAccounts = db.listAccounts(provider: "Antigravity")
         savedAccounts = allAccounts
+        let enabledCloudInDB = allAccounts.filter { $0.enabled && $0.id.hasPrefix("agy_cloud:") }
         // Include any enabled agy_cloud account that has either an access token OR a refresh token
-        let cloudAccounts: [(AccountRecord, String, String?)] = allAccounts
-            .filter { $0.enabled && $0.id.hasPrefix("agy_cloud:") }
+        let cloudAccounts: [(AccountRecord, String, String?)] = enabledCloudInDB
             .compactMap { acct in
                 let tok = Keychain.get("acct:\(acct.id):secret")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rt = Keychain.get("acct:\(acct.id):refresh")?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if tok.isEmpty && (rt?.isEmpty ?? true) { return nil }
                 return (acct, tok, (rt?.isEmpty == false) ? rt : nil)
             }
+        let missingCloudTokens = !enabledCloudInDB.isEmpty && cloudAccounts.isEmpty
 
         Task.detached { [weak self] in
             guard let self else { return }
@@ -415,21 +573,23 @@ final class AntigravityService: ObservableObject {
                 while true {
                     var cPlan: AntigravityPlanInfo?
                     var cModels: [AntigravityModelQuota] = []
+                    var cProjectId: String?
                     var statusErr: Error?
                     do {
-                        let pair = try await self.fetchCloudStatus(
+                        let triple = try await self.fetchCloudStatus(
                             accessToken: tok,
                             cachedEmail: acct.email,
                             fallbackLabel: acct.label
                         )
-                        cPlan = pair.0
-                        cModels = pair.1
+                        cPlan = triple.0
+                        cModels = triple.1
+                        cProjectId = triple.2
                     } catch {
                         statusErr = error
                     }
 
                     // Always run fetchQuotaGroups independently so Weekly/5h quota groups still populate
-                    let (cGroups, cNote) = await self.fetchQuotaGroups(accessToken: tok)
+                    let (cGroups, cNote) = await self.fetchQuotaGroups(accessToken: tok, projectId: cProjectId)
 
                     let is401 = (statusErr as NSError?)?.code == 401
                         || (cGroups.isEmpty && (cNote?.contains("HTTP 401") == true))
@@ -551,7 +711,11 @@ final class AntigravityService: ObservableObject {
 
                     let hasAnyDelta = !changedModels.isEmpty || !changedGroupWindows.isEmpty
                     let surface = hasAnyDelta ? SurfaceDetector.detectSurface(for: "Antigravity") : "Antigravity IDE/App"
-                    let meta = hasAnyDelta ? Self.readLatestBrainMetadata() : nil
+                    let brainMeta = hasAnyDelta ? Self.readLatestBrainMetadata() : nil
+                    let freshHook = self.lastHookAt.map { Date().timeIntervalSince($0) < 300 } ?? false
+                    let resolvedConvId = (freshHook ? self.lastHookConvId : nil) ?? brainMeta?.conversationId
+                    let resolvedTitle = (freshHook ? self.lastHookTitle : nil) ?? brainMeta?.title
+                    let resolvedPrompt = (freshHook ? self.lastHookPrompt : nil) ?? brainMeta?.prompt
 
                     for q in mergedModels {
                         if let prev = self.lastModelPercents[q.label], abs(round2(q.usedPercent - prev)) >= 0.05 {
@@ -562,9 +726,9 @@ final class AntigravityService: ObservableObject {
                                 model: q.label,
                                 effort: q.effort,
                                 scope: "AGY · \(q.label)",
-                                conversationId: meta?.conversationId,
-                                conversationTitle: meta?.title,
-                                promptContent: meta?.prompt,
+                                conversationId: resolvedConvId,
+                                conversationTitle: resolvedTitle,
+                                promptContent: resolvedPrompt,
                                 surface: surface,
                                 oldPercent: prev,
                                 newPercent: q.usedPercent,
@@ -578,16 +742,18 @@ final class AntigravityService: ObservableObject {
                         for w in g.windows {
                             let key = "\(g.name) · \(w.label)"
                             if let prev = self.lastModelPercents[key], abs(round2(w.usedPercent - prev)) >= 0.05, changedModels.isEmpty {
+                                let deltaModel = (freshHook ? self.lastHookModel : nil) ?? g.name
+                                let deltaEffort = (freshHook ? self.lastHookEffort : nil) ?? "Standard"
                                 self.db.recordEvent(NewUsageEvent(
                                     provider: "Antigravity",
                                     accountId: primaryAcctId,
                                     accountLabel: primaryAcctLabel,
-                                    model: g.name,
-                                    effort: "Standard",
+                                    model: deltaModel,
+                                    effort: deltaEffort,
                                     scope: key,
-                                    conversationId: meta?.conversationId,
-                                    conversationTitle: meta?.title,
-                                    promptContent: meta?.prompt,
+                                    conversationId: resolvedConvId,
+                                    conversationTitle: resolvedTitle,
+                                    promptContent: resolvedPrompt,
                                     surface: surface,
                                     oldPercent: prev,
                                     newPercent: w.usedPercent,
@@ -613,7 +779,9 @@ final class AntigravityService: ObservableObject {
                     self.connected = false
                     self.connectionMode = nil
                     self.quotaGroups = []
-                    if let cErr = finalCloudLastError {
+                    if missingCloudTokens {
+                        self.error = "Tài khoản Antigravity Cloud chưa có token trong kho bảo mật mới. Vui lòng bấm \"Đăng nhập Google (OAuth)\" lại để cấp token."
+                    } else if let cErr = finalCloudLastError {
                         self.error = cErr.localizedDescription
                     } else if case .failure(let lErr) = localRes {
                         self.error = lErr.localizedDescription
@@ -652,22 +820,24 @@ final class AntigravityService: ObservableObject {
         accessToken: String,
         cachedEmail: String?,
         fallbackLabel: String
-    ) async throws -> (AntigravityPlanInfo?, [AntigravityModelQuota]) {
+    ) async throws -> (AntigravityPlanInfo?, [AntigravityModelQuota], String?) {
         let sess = await MainActor.run { self.cloudSession }
+        // Match Windows priority: cloudcode-pa first, then daily-cloudcode-pa, then sandbox.
+        // Try each base URL until we get non-empty model quotas (don't stop early on empty models).
         let baseURLs = [
-            "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com",
+            "https://daily-cloudcode-pa.googleapis.com",
             "https://daily-cloudcode-pa.sandbox.googleapis.com"
         ]
         let loadBody = #"{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#.data(using: .utf8)
 
-        var activeBase: String?
-        var loadJson: [String: Any]?
+        var bestPlan: AntigravityPlanInfo?
+        var bestProjectId: String?
         var lastErr: Error?
 
         for base in baseURLs {
-            guard let url = URL(string: "\(base)/v1internal:loadCodeAssist") else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 15)
+            guard let loadURL = URL(string: "\(base)/v1internal:loadCodeAssist") else { continue }
+            var req = URLRequest(url: loadURL, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -677,190 +847,216 @@ final class AntigravityService: ObservableObject {
             do {
                 let (data, resp) = try await sess.data(for: req)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if (200..<300).contains(code) {
-                    activeBase = base
-                    loadJson = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-                    break
+                guard (200..<300).contains(code) else {
+                    lastErr = NSError(domain: "AntigravityCloud", code: code, userInfo: [
+                        NSLocalizedDescriptionKey: Self.extractGoogleError(data, code: code)
+                    ])
+                    continue
                 }
-                lastErr = NSError(domain: "AntigravityCloud", code: code, userInfo: [
-                    NSLocalizedDescriptionKey: Self.extractGoogleError(data, code: code)
-                ])
+
+                let loadJson = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                var projectId: String?
+                if let pStr = loadJson["cloudaicompanionProject"] as? String {
+                    projectId = pStr
+                } else if let pObj = loadJson["cloudaicompanionProject"] as? [String: Any] {
+                    projectId = pObj["id"] as? String
+                }
+
+                let paidTier = loadJson["paidTier"] as? [String: Any]
+                let curTier = loadJson["currentTier"] as? [String: Any]
+                let tierName = (paidTier?["name"] as? String)
+                    ?? (curTier?["name"] as? String)
+                    ?? (paidTier?["id"] as? String)
+                    ?? (curTier?["id"] as? String)
+                    ?? "Cloud OAuth"
+
+                var email = (loadJson["email"] as? String) ?? (loadJson["userEmail"] as? String)
+                if email == nil || !(email!.contains("@")) { email = cachedEmail }
+                if email == nil || !(email!.contains("@")) {
+                    email = await Self.fetchGoogleUserinfoEmail(accessToken: accessToken)
+                }
+
+                let planInfo = AntigravityPlanInfo(
+                    email: email ?? (fallbackLabel.contains("@") ? fallbackLabel : nil),
+                    planName: tierName,
+                    availableCredits: nil,
+                    monthlyCredits: nil
+                )
+                if bestPlan == nil { bestPlan = planInfo }
+                if bestProjectId == nil { bestProjectId = projectId }
+
+                var modelsReq = URLRequest(url: URL(string: "\(base)/v1internal:fetchAvailableModels")!, timeoutInterval: 15)
+                modelsReq.httpMethod = "POST"
+                modelsReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                modelsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                modelsReq.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+                if let projectId, !projectId.isEmpty {
+                    modelsReq.httpBody = try? JSONSerialization.data(withJSONObject: ["project": projectId])
+                } else {
+                    modelsReq.httpBody = "{}".data(using: .utf8)
+                }
+
+                let (modelsData, modelsResp) = try await sess.data(for: modelsReq)
+                let modelsCode = (modelsResp as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(modelsCode) else {
+                    lastErr = NSError(domain: "AntigravityCloud", code: modelsCode, userInfo: [
+                        NSLocalizedDescriptionKey: Self.extractGoogleError(modelsData, code: modelsCode)
+                    ])
+                    continue
+                }
+
+                let modelsRoot = (try? JSONSerialization.jsonObject(with: modelsData) as? [String: Any]) ?? [:]
+                var quotas: [AntigravityModelQuota] = []
+                var seen = Set<String>()
+
+                if let modelDict = modelsRoot["models"] as? [String: [String: Any]] {
+                    for (modelId, info) in modelDict.sorted(by: { $0.key < $1.key }) {
+                        guard let qi = info["quotaInfo"] as? [String: Any],
+                              let rawRem = ((qi["remainingFraction"] ?? qi["remaining_fraction"]) as? NSNumber)?.doubleValue else { continue }
+                        let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? modelId
+                        let cleanLabel = label.isEmpty ? modelId : label
+                        guard seen.insert(cleanLabel).inserted else { continue }
+                        let remFrac = min(max(rawRem, 0.0), 1.0)
+                        let remPct = remFrac * 100.0
+                        let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+                        let resetsAt = (qi["resetTime"] as? String) ?? (qi["reset_time"] as? String)
+                        quotas.append(AntigravityModelQuota(
+                            id: modelId,
+                            label: cleanLabel,
+                            effort: Self.parseEffort(from: cleanLabel),
+                            usedPercent: usedPct,
+                            remainingPercent: remPct,
+                            resetsAt: resetsAt,
+                            resetDate: parseISO(resetsAt)
+                        ))
+                    }
+                } else if let modelArr = modelsRoot["models"] as? [[String: Any]] {
+                    for info in modelArr {
+                        let qi = (info["quotaInfo"] as? [String: Any]) ?? info
+                        guard let rawRem = ((qi["remainingFraction"] ?? qi["remaining_fraction"]) as? NSNumber)?.doubleValue else { continue }
+                        let modelId = (info["model"] as? String) ?? (info["id"] as? String) ?? UUID().uuidString
+                        let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? modelId
+                        let cleanLabel = label.isEmpty ? modelId : label
+                        guard seen.insert(cleanLabel).inserted else { continue }
+                        let remFrac = min(max(rawRem, 0.0), 1.0)
+                        let remPct = remFrac * 100.0
+                        let usedPct = max(0.0, min(100.0, 100.0 - remPct))
+                        let resetsAt = (qi["resetTime"] as? String) ?? (qi["reset_time"] as? String)
+                        quotas.append(AntigravityModelQuota(
+                            id: modelId,
+                            label: cleanLabel,
+                            effort: Self.parseEffort(from: cleanLabel),
+                            usedPercent: usedPct,
+                            remainingPercent: remPct,
+                            resetsAt: resetsAt,
+                            resetDate: parseISO(resetsAt)
+                        ))
+                    }
+                }
+
+                quotas.sort { $0.label < $1.label }
+                if !quotas.isEmpty {
+                    return (planInfo, quotas, projectId)
+                }
             } catch {
                 lastErr = error
             }
         }
 
-        guard let loadJson, let baseURL = activeBase else {
-            throw lastErr ?? NSError(domain: "AntigravityCloud", code: 0, userInfo: [
-                NSLocalizedDescriptionKey: "Không kết nối được Antigravity Cloud API."
-            ])
+        if let bestPlan {
+            return (bestPlan, [], bestProjectId)
         }
-
-        var projectId: String?
-        if let pStr = loadJson["cloudaicompanionProject"] as? String {
-            projectId = pStr
-        } else if let pObj = loadJson["cloudaicompanionProject"] as? [String: Any] {
-            projectId = pObj["id"] as? String
-        }
-
-        let paidTier = loadJson["paidTier"] as? [String: Any]
-        let curTier = loadJson["currentTier"] as? [String: Any]
-        let tierName = (paidTier?["name"] as? String)
-            ?? (curTier?["name"] as? String)
-            ?? (paidTier?["id"] as? String)
-            ?? (curTier?["id"] as? String)
-            ?? "Cloud OAuth"
-
-        var email = (loadJson["email"] as? String) ?? (loadJson["userEmail"] as? String)
-        if email == nil || !(email!.contains("@")) {
-            email = cachedEmail
-        }
-        if email == nil || !(email!.contains("@")) {
-            email = await Self.fetchGoogleUserinfoEmail(accessToken: accessToken)
-        }
-
-        var modelsReq = URLRequest(url: URL(string: "\(baseURL)/v1internal:fetchAvailableModels")!, timeoutInterval: 15)
-        modelsReq.httpMethod = "POST"
-        modelsReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        modelsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        modelsReq.setValue("antigravity", forHTTPHeaderField: "User-Agent")
-        if let projectId, !projectId.isEmpty {
-            modelsReq.httpBody = try? JSONSerialization.data(withJSONObject: ["project": projectId])
-        } else {
-            modelsReq.httpBody = "{}".data(using: .utf8)
-        }
-
-        let (modelsData, modelsResp) = try await sess.data(for: modelsReq)
-        let modelsCode = (modelsResp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(modelsCode) else {
-            throw NSError(domain: "AntigravityCloud", code: modelsCode, userInfo: [
-                NSLocalizedDescriptionKey: Self.extractGoogleError(modelsData, code: modelsCode)
-            ])
-        }
-
-        let modelsRoot = (try? JSONSerialization.jsonObject(with: modelsData) as? [String: Any]) ?? [:]
-        var quotas: [AntigravityModelQuota] = []
-        var seen = Set<String>()
-
-        if let modelDict = modelsRoot["models"] as? [String: [String: Any]] {
-            for (modelId, info) in modelDict.sorted(by: { $0.key < $1.key }) {
-                guard let qi = info["quotaInfo"] as? [String: Any],
-                      let rawRem = (qi["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
-                let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? modelId
-                let cleanLabel = label.isEmpty ? modelId : label
-                guard seen.insert(cleanLabel).inserted else { continue }
-                let remFrac = min(max(rawRem, 0.0), 1.0)
-                let remPct = remFrac * 100.0
-                let usedPct = max(0.0, min(100.0, 100.0 - remPct))
-                let resetsAt = qi["resetTime"] as? String
-                quotas.append(AntigravityModelQuota(
-                    id: modelId,
-                    label: cleanLabel,
-                    effort: Self.parseEffort(from: cleanLabel),
-                    usedPercent: usedPct,
-                    remainingPercent: remPct,
-                    resetsAt: resetsAt,
-                    resetDate: parseISO(resetsAt)
-                ))
-            }
-        } else if let modelArr = modelsRoot["models"] as? [[String: Any]] {
-            for info in modelArr {
-                let qi = (info["quotaInfo"] as? [String: Any]) ?? info
-                guard let rawRem = (qi["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
-                let modelId = (info["model"] as? String) ?? (info["id"] as? String) ?? UUID().uuidString
-                let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? modelId
-                let cleanLabel = label.isEmpty ? modelId : label
-                guard seen.insert(cleanLabel).inserted else { continue }
-                let remFrac = min(max(rawRem, 0.0), 1.0)
-                let remPct = remFrac * 100.0
-                let usedPct = max(0.0, min(100.0, 100.0 - remPct))
-                let resetsAt = qi["resetTime"] as? String
-                quotas.append(AntigravityModelQuota(
-                    id: modelId,
-                    label: cleanLabel,
-                    effort: Self.parseEffort(from: cleanLabel),
-                    usedPercent: usedPct,
-                    remainingPercent: remPct,
-                    resetsAt: resetsAt,
-                    resetDate: parseISO(resetsAt)
-                ))
-            }
-        }
-
-        quotas.sort { $0.label < $1.label }
-
-        let planInfo = AntigravityPlanInfo(
-            email: email ?? (fallbackLabel.contains("@") ? fallbackLabel : nil),
-            planName: tierName,
-            availableCredits: nil,
-            monthlyCredits: nil
-        )
-        return (planInfo, quotas)
+        throw lastErr ?? NSError(domain: "AntigravityCloud", code: 0, userInfo: [
+            NSLocalizedDescriptionKey: "Không kết nối được Antigravity Cloud API."
+        ])
     }
 
-    private nonisolated func fetchQuotaGroups(accessToken: String) async -> ([AgyQuotaGroup], String?) {
+    private nonisolated func fetchQuotaGroups(accessToken: String, projectId: String? = nil) async -> ([AgyQuotaGroup], String?) {
         let sess = await MainActor.run { self.cloudSession }
         let bases = [
             "https://daily-cloudcode-pa.googleapis.com",
             "https://cloudcode-pa.googleapis.com"
         ]
         let agents = ["antigravity/hub/2.38.0", "antigravity"]
+        let bodyData: Data
+        if let pid = projectId, !pid.isEmpty,
+           let d = try? JSONSerialization.data(withJSONObject: ["project": pid]) {
+            bodyData = d
+        } else {
+            bodyData = "{}".data(using: .utf8)!
+        }
         var lastErr: String?
+        var lastRaw: String?
 
         for base in bases {
             for agent in agents {
-                guard let url = URL(string: "\(base)/v1internal:retrieveUserQuotaSummary") else { continue }
-                var req = URLRequest(url: url, timeoutInterval: 15)
-                req.httpMethod = "POST"
-                req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue(agent, forHTTPHeaderField: "User-Agent")
-                req.httpBody = "{}".data(using: .utf8)
+                for body in ["{}".data(using: .utf8)!, bodyData] {
+                    guard let url = URL(string: "\(base)/v1internal:retrieveUserQuotaSummary") else { continue }
+                    var req = URLRequest(url: url, timeoutInterval: 15)
+                    req.httpMethod = "POST"
+                    req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue(agent, forHTTPHeaderField: "User-Agent")
+                    req.httpBody = body
 
-                do {
-                    let (data, resp) = try await sess.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    if (200..<300).contains(code),
-                       let obj = try? JSONSerialization.jsonObject(with: data) {
-                        let groups = parseQuotaGroups(obj)
-                        if !groups.isEmpty {
-                            return (groups, nil)
+                    do {
+                        let (data, resp) = try await sess.data(for: req)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        if (200..<300).contains(code),
+                           let obj = try? JSONSerialization.jsonObject(with: data) {
+                            let groups = parseQuotaGroups(obj)
+                            if !groups.isEmpty {
+                                return (groups, nil)
+                            }
+                            if let rawStr = String(data: data, encoding: .utf8), !rawStr.isEmpty {
+                                lastRaw = String(rawStr.prefix(240))
+                            }
+                        } else {
+                            lastErr = Self.extractGoogleError(data, code: code)
                         }
-                    } else {
-                        lastErr = Self.extractGoogleError(data, code: code)
+                    } catch {
+                        lastErr = error.localizedDescription
                     }
-                } catch {
-                    lastErr = error.localizedDescription
+                    if body == bodyData { break }
                 }
             }
         }
-        return ([], lastErr)
+        if let raw = lastRaw {
+            return ([], "API hạn mức trả dữ liệu chưa nhận diện được: \(raw)")
+        }
+        return ([], lastErr ?? "Đã kết nối Cloud nhưng chưa đọc được nhóm hạn mức 5h/tuần.")
     }
 
     private nonisolated func collectQuotaEntries(_ value: Any, ctx: String, out: inout [(String, Double, String?)]) {
         if let dict = value as? [String: Any] {
             var here = ctx
-            for k in ["id", "name", "label", "model", "modelGroup", "quotaGroup", "type", "window", "period", "duration"] {
+            for k in ["id", "name", "label", "model", "modelGroup", "model_group", "quotaGroup", "quota_group", "type", "window", "period", "duration"] {
                 if let s = dict[k] as? String, !s.isEmpty {
                     here += " " + s.lowercased()
                 }
             }
             var rem: Double?
-            if let rf = (dict["remainingFraction"] as? NSNumber)?.doubleValue {
+            if let rf = ((dict["remainingFraction"] ?? dict["remaining_fraction"]) as? NSNumber)?.doubleValue {
                 rem = rf
-            } else if let uf = (dict["usedFraction"] as? NSNumber)?.doubleValue {
+            } else if let uf = ((dict["usedFraction"] ?? dict["used_fraction"]) as? NSNumber)?.doubleValue {
                 rem = 1.0 - uf
-            } else if let rp = ((dict["remainingPercent"] ?? dict["remainingPercentage"]) as? NSNumber)?.doubleValue {
+            } else if let rp = ((dict["remainingPercent"] ?? dict["remaining_percent"] ?? dict["remainingPercentage"] ?? dict["remaining_percentage"]) as? NSNumber)?.doubleValue {
                 rem = rp > 1.0 ? rp / 100.0 : rp
+            } else if let up = ((dict["usedPercent"] ?? dict["used_percent"] ?? dict["usedPercentage"] ?? dict["used_percentage"]) as? NSNumber)?.doubleValue {
+                let frac = up > 1.0 ? up / 100.0 : up
+                rem = 1.0 - frac
             }
             if let rem {
                 let reset = (dict["resetTime"] as? String)
+                    ?? (dict["reset_time"] as? String)
                     ?? (dict["resetsAt"] as? String)
+                    ?? (dict["resets_at"] as? String)
                     ?? (dict["resetAt"] as? String)
+                    ?? (dict["reset_at"] as? String)
                 out.append((here, min(max(rem, 0.0), 1.0), reset))
             }
             for (k, child) in dict {

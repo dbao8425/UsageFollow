@@ -1,6 +1,6 @@
 [package]
 name = "usage_follow"
-version = "2.7.2"
+version = "2.7.3"
 edition = "2021"
 description = "Usage Follow v2.7 - Multi-Account AI Usage Monitor (Claude, Antigravity, Gemini, ChatGPT) with Cross-Device Sync & Auto-Update"
 

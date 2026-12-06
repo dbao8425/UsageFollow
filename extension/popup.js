@@ -159,7 +159,8 @@ async function loadState() {
       sendBg({
         type: "GEMINI_TRIGGER_USAGE_SYNC",
         force: false,
-        accountKey: selectedAccountKey || "default"
+        accountKey: selectedAccountKey || "default",
+        allowTabFallback: false
       });
     }
   }
@@ -234,7 +235,8 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
   await sendBg({
     type: "GEMINI_TRIGGER_USAGE_SYNC",
     force: true,
-    accountKey: selectedAccountKey || "default"
+    accountKey: selectedAccountKey || "default",
+    allowTabFallback: true
   });
   const res = await sendBg({ type: "GEMINI_SYNC_HEARTBEAT" });
   await checkHealth();

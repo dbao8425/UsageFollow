@@ -241,7 +241,19 @@ final class GeminiService: ObservableObject {
             createdAt: ISO8601DateFormatter().string(from: Date())
         ))
 
-        let isSyncOnly = scopeClean.caseInsensitiveCompare("Sync") == .orderedSame && !limitHit
+        let isSyncOnly = (scopeClean.caseInsensitiveCompare("Sync") == .orderedSame
+            || scopeClean.caseInsensitiveCompare("UsageSync") == .orderedSame) && !limitHit
+
+        let cleanTitle: String? = {
+            guard let raw = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            let lower = raw.lowercased()
+            if lower == "cách sử dụng" || lower == "usage" || lower == "gemini" {
+                return nil
+            }
+            return raw
+        }()
 
         if !isSyncOnly {
             let dbCount5h = db.countRecentEvents(provider: "Gemini", accountId: accountId, hours: 5)
@@ -258,7 +270,7 @@ final class GeminiService: ObservableObject {
                     effort: effortClean,
                     scope: scopeClean,
                     conversationId: conversationId,
-                    conversationTitle: conversationTitle,
+                    conversationTitle: cleanTitle,
                     promptContent: effectivePrompt,
                     surface: resolvedSurface,
                     oldPercent: oldP,

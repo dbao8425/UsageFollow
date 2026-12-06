@@ -273,6 +273,40 @@ async function tryFetchGeminiUsageSilent(target = {}) {
   }
 }
 
+async function tryHiddenIframeInGeminiTab(target = {}) {
+  try {
+    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    const candidates = tabs.filter(
+      (t) => typeof t.id === "number" && t.url && !/\/(?:u\/\d+\/)?usage(?:\/|\?|$)/.test(t.url)
+    );
+    if (candidates.length === 0) {
+      return { ok: false, reason: "no_gemini_tab" };
+    }
+    const desiredIdx =
+      target.authUserIndex !== null && target.authUserIndex !== undefined
+        ? String(target.authUserIndex).trim()
+        : null;
+    candidates.sort((a, b) => {
+      const aMatch = desiredIdx && extractAuthUserIndexFromUrl(a.url) === desiredIdx ? 1 : 0;
+      const bMatch = desiredIdx && extractAuthUserIndexFromUrl(b.url) === desiredIdx ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      return (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    });
+    for (const tab of candidates) {
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, {
+          type: "UF_SYNC_USAGE_IFRAME",
+          authUserIndex: target.authUserIndex ?? null
+        });
+        if (res && res.ok) {
+          return { ok: true, method: "hidden_iframe", tabId: tab.id };
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return { ok: false, reason: "iframe_unavailable" };
+}
+
 async function openBackgroundUsageTab(target = {}) {
   closeBgUsageTab();
   try {
@@ -311,7 +345,16 @@ async function triggerGeminiUsageSync(force = false, hint = {}) {
     if (fetchRes.ok) {
       return fetchRes;
     }
-    return await openBackgroundUsageTab(target);
+    const iframeRes = await tryHiddenIframeInGeminiTab(target);
+    if (iframeRes.ok) {
+      return iframeRes;
+    }
+    // Never pop a visible tab automatically; only fall back to a background tab
+    // when the user explicitly clicked "Đồng bộ" and no Gemini tab is open.
+    if (hint && hint.allowTabFallback) {
+      return await openBackgroundUsageTab(target);
+    }
+    return { ok: true, skipped: "no_gemini_tab_for_iframe" };
   } finally {
     bgUsageInFlight = false;
   }
@@ -356,6 +399,16 @@ chrome.runtime.onStartup.addListener(() => {
 ensureAlarm();
 checkAppHealthAndAutoReload();
 
+function sanitizeConversationTitle(title) {
+  if (!title || typeof title !== "string") return null;
+  const cleaned = title.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (/^(?:google\s+)?gemini$|^cách sử dụng$|^mức sử dụng$|^hạn mức$|^usage(?:\s+limit)?$|^google one$/i.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
 function buildIngestPayload(meta, stats, overrides = {}) {
   const email =
     meta && typeof meta.account_email === "string" && meta.account_email.trim()
@@ -367,6 +420,14 @@ function buildIngestPayload(meta, stats, overrides = {}) {
       : email
         ? `Google One (${email})`
         : "Gemini Web (Google One)";
+  const convId =
+    overrides.conversation_id !== undefined
+      ? overrides.conversation_id
+      : (meta && meta.conversation_id) || null;
+  const rawTitle =
+    overrides.conversation_title !== undefined
+      ? overrides.conversation_title
+      : (meta && meta.conversation_title) || null;
 
   return {
     provider: "Gemini",
@@ -375,8 +436,8 @@ function buildIngestPayload(meta, stats, overrides = {}) {
     model: (meta && meta.model) || "Gemini Web",
     effort: (meta && meta.effort) || "Auto",
     scope: overrides.scope || (meta && meta.scope) || "Google One / Web",
-    conversation_id: (meta && meta.conversation_id) || null,
-    conversation_title: (meta && meta.conversation_title) || null,
+    conversation_id: convId,
+    conversation_title: sanitizeConversationTitle(rawTitle),
     prompt_content:
       overrides.prompt_content !== undefined
         ? overrides.prompt_content
@@ -507,11 +568,17 @@ async function handleRealUsageEvent(rawPayload) {
   await chrome.storage.local.set({
     accountUsage,
     activeAccountKey: accountKey,
-    lastAccountMeta: meta
+    lastAccountMeta: meta,
+    lastRealUsageSyncAt: now
   });
 
+  // Close background /usage tab immediately once real % has been scraped
+  closeBgUsageTab();
+
   const ingestPayload = buildIngestPayload(meta, stats, {
-    scope: "UsageSync",
+    scope: "Sync",
+    conversation_id: null,
+    conversation_title: null,
     prompt_content: null
   });
   const res = await postIngest(ingestPayload, false);
@@ -560,7 +627,7 @@ async function handlePromptEvent(rawPayload) {
     effort: rawPayload.effort || "Auto",
     scope: rawPayload.scope || "Google One / Web",
     conversation_id: rawPayload.conversation_id || null,
-    conversation_title: rawPayload.conversation_title || null,
+    conversation_title: sanitizeConversationTitle(rawPayload.conversation_title),
     prompt_content: rawPayload.prompt_content || null,
     surface: rawPayload.surface || "Web (Gemini)",
     limit_hit: Boolean(rawPayload.limit_hit || stats.is_limit_active),
@@ -640,7 +707,9 @@ async function handleSyncHeartbeat(rawPayload, forceMetaFromStorageOnly = false)
     model: incoming.model || storedMeta.model || "Gemini Web",
     effort: incoming.effort || storedMeta.effort || "Auto",
     conversation_id: incoming.conversation_id ?? storedMeta.conversation_id ?? null,
-    conversation_title: incoming.conversation_title ?? storedMeta.conversation_title ?? null,
+    conversation_title: sanitizeConversationTitle(
+      incoming.conversation_title ?? storedMeta.conversation_title ?? null
+    ),
     surface: incoming.surface || storedMeta.surface || "Web (Gemini)",
     limit_hit: Boolean(incoming.limit_hit || stats.is_limit_active),
     limit_message: incoming.limit_message || stats.limit_message || null
@@ -728,7 +797,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const hint = {
       authUserIndex: msg.authUserIndex ?? senderIdx,
       email: msg.accountEmail ?? null,
-      accountKey: msg.accountKey ?? null
+      accountKey: msg.accountKey ?? null,
+      allowTabFallback: Boolean(msg.allowTabFallback)
     };
     enqueue(() => triggerGeminiUsageSync(Boolean(msg.force), hint))
       .then(sendResponse)
