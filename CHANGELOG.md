@@ -6,6 +6,9 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ## [2.7.4] - 2026-12-06
 
+### Fixed
+- **macOS Antigravity refresh deadlock**: `runCmd` đọc output trước khi chờ tiến trình (và có timeout 8s), tránh treo khi `ps -ax` vượt bộ đệm pipe 64 KB làm Antigravity luôn "Ngoại tuyến" và không hiện % 5h/7d.
+
 ### Changed
 - **macOS Menu Bar Native Ticker**:
   - Xóa nền capsule tối (vùng đệm) trên thanh menu macOS; `[Logo AI] + text` nay hiển thị trực tiếp gọn gàng trên thanh menu gốc của macOS với tự động tương phản Light/Dark (giữ nguyên nhịp 3.0 giây/mốc và icon `stopwatch` ở trạng thái chờ).

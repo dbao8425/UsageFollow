@@ -978,8 +978,9 @@ final class AntigravityService: ObservableObject {
     private nonisolated func fetchQuotaGroups(accessToken: String, projectId: String? = nil) async -> ([AgyQuotaGroup], String?) {
         let sess = await MainActor.run { self.cloudSession }
         let bases = [
+            "https://cloudcode-pa.googleapis.com",
             "https://daily-cloudcode-pa.googleapis.com",
-            "https://cloudcode-pa.googleapis.com"
+            "https://daily-cloudcode-pa.sandbox.googleapis.com"
         ]
         let agents = ["antigravity/hub/2.38.0", "antigravity"]
         let bodyData: Data
@@ -1034,9 +1035,26 @@ final class AntigravityService: ObservableObject {
     private nonisolated func collectQuotaEntries(_ value: Any, ctx: String, out: inout [(String, Double, String?)]) {
         if let dict = value as? [String: Any] {
             var here = ctx
-            for k in ["id", "name", "label", "model", "modelGroup", "model_group", "quotaGroup", "quota_group", "type", "window", "period", "duration"] {
-                if let s = dict[k] as? String, !s.isEmpty {
-                    here += " " + s.lowercased()
+            for (k, val) in dict {
+                let kl = k.lowercased()
+                if let s = val as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty && t.count <= 80
+                        && kl != "resettime" && kl != "reset_time"
+                        && kl != "resetsat" && kl != "resets_at"
+                        && kl != "resetat" && kl != "reset_at"
+                        && !t.hasPrefix("http") {
+                        let low = t.lowercased()
+                        here += " " + low
+                        if low == "18000s" { here += " 5h" }
+                        else if low == "604800s" { here += " weekly" }
+                    }
+                } else if let n = val as? NSNumber, !(val is Bool) {
+                    if kl.contains("second") || kl.contains("duration") || kl.contains("window") || kl.contains("period") || kl.contains("interval") {
+                        let secs = n.int64Value
+                        if (17_000...19_000).contains(secs) { here += " 5h" }
+                        else if (600_000...610_000).contains(secs) { here += " weekly" }
+                    }
                 }
             }
             var rem: Double?
@@ -1086,10 +1104,19 @@ final class AntigravityService: ObservableObject {
             }
 
             let windowLabel: String
-            if ctx.contains("weekly") || ctx.contains("week") {
+            if ctx.contains("weekly") || ctx.contains("week") || ctx.contains("7d") || ctx.contains("7_day") || ctx.contains("7 day") || ctx.contains("7-day") {
                 windowLabel = "Weekly limit"
-            } else if ctx.contains("5h") || ctx.contains("5_hour") || ctx.contains("five") || ctx.contains("5 hour") || ctx.contains("hour") {
+            } else if ctx.contains("5h") || ctx.contains("5hr") || ctx.contains("5-hr") || ctx.contains("5_hour") || ctx.contains("five") || ctx.contains("5 hour") || ctx.contains("hour") || ctx.contains("short") || ctx.contains("session") || ctx.contains("rolling") {
                 windowLabel = "5h limit"
+            } else if let rd = parseISO(reset) {
+                let secs = rd.timeIntervalSinceNow
+                if secs > 0 && secs <= 8 * 3600 {
+                    windowLabel = "5h limit"
+                } else if secs >= 24 * 3600 {
+                    windowLabel = "Weekly limit"
+                } else {
+                    continue
+                }
             } else {
                 continue
             }
@@ -1116,7 +1143,47 @@ final class AntigravityService: ObservableObject {
 
         groups.sort { ($0.name.hasPrefix("Gemini") ? 0 : 1) < ($1.name.hasPrefix("Gemini") ? 0 : 1) }
         for i in groups.indices {
-            groups[i].windows.sort { ($0.label.hasPrefix("Weekly") ? 0 : 1) < ($1.label.hasPrefix("Weekly") ? 0 : 1) }
+            groups[i].windows.sort { ($0.label.hasPrefix("5h") ? 0 : 1) < ($1.label.hasPrefix("5h") ? 0 : 1) }
+        }
+        return groups
+    }
+
+    private nonisolated static func mergeQuotaGroups(_ existing: [AgyQuotaGroup], withModels models: [AntigravityModelQuota]) -> [AgyQuotaGroup] {
+        var groups = existing
+        let specs: [(String, Bool)] = [
+            ("Gemini Models", true),
+            ("Claude and GPT models", false)
+        ]
+        for (groupName, isGemini) in specs {
+            let matching = models.filter { m in
+                let low = m.label.lowercased()
+                if isGemini {
+                    return low.contains("gemini") || low.contains("gemma")
+                } else {
+                    return low.contains("claude") || low.contains("gpt") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku") || low.contains("o1") || low.contains("o3") || low.contains("o4")
+                }
+            }
+            guard let best = matching.max(by: { $0.usedPercent < $1.usedPercent }) else { continue }
+            let idx: Int
+            if let found = groups.firstIndex(where: { $0.name == groupName }) {
+                idx = found
+            } else {
+                groups.append(AgyQuotaGroup(name: groupName, windows: []))
+                idx = groups.count - 1
+            }
+            if !groups[idx].windows.contains(where: { $0.label == "5h limit" }) {
+                groups[idx].windows.append(AgyQuotaWindow(
+                    label: "5h limit",
+                    usedPercent: best.usedPercent,
+                    remainingPercent: best.remainingPercent,
+                    resetsAt: best.resetsAt,
+                    resetDate: best.resetDate
+                ))
+            }
+        }
+        groups.sort { ($0.name.hasPrefix("Gemini") ? 0 : 1) < ($1.name.hasPrefix("Gemini") ? 0 : 1) }
+        for i in groups.indices {
+            groups[i].windows.sort { ($0.label.hasPrefix("5h") ? 0 : 1) < ($1.label.hasPrefix("5h") ? 0 : 1) }
         }
         return groups
     }
@@ -1466,8 +1533,14 @@ final class AntigravityService: ObservableObject {
         p.standardError = Pipe()
         do {
             try p.run()
-            p.waitUntilExit()
+            // Watchdog: never let a stuck child block the whole refresh.
+            let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: watchdog)
+            // Drain stdout BEFORE waiting: `ps -ax` can exceed the 64 KB pipe buffer,
+            // which deadlocks if we waitUntilExit() first.
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            watchdog.cancel()
             return String(data: data, encoding: .utf8)
         } catch {
             return nil
