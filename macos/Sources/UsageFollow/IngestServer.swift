@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.1 on macOS.
+/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.2 on macOS.
 /// Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
 /// and runtime endpoint bridges from Antigravity 2.0 hooks.
 @MainActor
@@ -175,7 +175,7 @@ final class IngestServer: ObservableObject {
             Self.writeResponse(
                 fd: fd,
                 status: "200 OK",
-                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.1","extension_version":"2.7.1","platform":"macos"}"#
+                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.2","extension_version":"2.7.2","platform":"macos"}"#
             )
             return
         }

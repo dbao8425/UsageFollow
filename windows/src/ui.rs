@@ -303,7 +303,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.1 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.7.2 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 

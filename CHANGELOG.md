@@ -4,6 +4,15 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.2] - 2026-12-06
+
+### Fixed
+- **macOS Keychain Prompt Elimination (`Keychain.swift`)**:
+  - Loại bỏ hoàn toàn tình trạng macOS hỏi mật khẩu Keychain lặp đi lặp lại sau mỗi lần khởi động lại hoặc tự động cập nhật (do chữ ký ad-hoc đổi CDHash).
+  - Chuyển lưu trữ bí mật cục bộ sang kho mã hoá **AES-256-GCM (`CryptoKit`)** tại `~/Library/Application Support/UsageFollow/secrets.enc` với quyền POSIX `0600` (chỉ chủ sở hữu đọc/ghi), khóa dẫn xuất từ `IOPlatformUUID` kèm bộ nhớ đệm `NSLock` trong RAM.
+
+---
+
 ## [2.7.1] - 2026-12-06
 
 ### Added
