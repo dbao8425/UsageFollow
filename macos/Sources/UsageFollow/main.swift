@@ -181,24 +181,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let url = Bundle.main.resourceURL?
             .appendingPathComponent("ProviderIcons", isDirectory: true)
             .appendingPathComponent("\(provider.rawValue).png"),
-           let raw = NSImage(contentsOf: url) {
-            let finalImg: NSImage
-            if provider == .chatgpt {
-                // Monochrome black OpenAI glyph -> tint crisp white for high contrast inside the dark pill
-                let tinted = NSImage(size: NSSize(width: 36, height: 36), flipped: false) { rect in
-                    raw.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-                    NSColor.white.setFill()
-                    rect.fill(using: .sourceAtop)
-                    return true
-                }
-                tinted.isTemplate = false
-                finalImg = tinted
-            } else {
-                raw.isTemplate = false
-                finalImg = raw
-            }
-            iconCache[provider] = finalImg
-            return finalImg
+           let img = NSImage(contentsOf: url) {
+            img.size = NSSize(width: 16, height: 16)
+            // ChatGPT logo is monochrome black -> template adapts automatically to dark/light menu bars.
+            // Claude, Antigravity, and Gemini keep their official full-color artwork.
+            img.isTemplate = (provider == .chatgpt)
+            iconCache[provider] = img
+            return img
         }
         let fallback = NSImage(systemSymbolName: "sparkles", accessibilityDescription: provider.rawValue)
         fallback?.isTemplate = true
@@ -335,59 +324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func renderTickerPill(provider: TickerProvider, text: String) -> NSImage {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.white
-        ]
-        let attrText = NSAttributedString(string: text, attributes: attrs)
-        let textSize = attrText.size()
-
-        let pillHeight: CGFloat = 20
-        let leftPad: CGFloat = 8
-        let iconSize: CGFloat = 15
-        let gap: CGFloat = 5
-        let rightPad: CGFloat = 9
-        let pillWidth = ceil(leftPad + iconSize + gap + textSize.width + rightPad)
-
-        let icon = providerIcon(for: provider)
-        let img = NSImage(size: NSSize(width: pillWidth, height: pillHeight), flipped: false) { rect in
-            let insetRect = rect.insetBy(dx: 0.25, dy: 0.25)
-            let path = NSBezierPath(roundedRect: insetRect, xRadius: 10, yRadius: 10)
-            NSColor(white: 0.08, alpha: 0.82).setFill()
-            path.fill()
-            NSColor.white.withAlphaComponent(0.14).setStroke()
-            path.lineWidth = 0.5
-            path.stroke()
-
-            if let icon {
-                let iconRect = NSRect(
-                    x: leftPad,
-                    y: (pillHeight - iconSize) / 2.0,
-                    width: iconSize,
-                    height: iconSize
-                )
-                icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-            }
-
-            let textPoint = NSPoint(
-                x: leftPad + iconSize + gap,
-                y: (pillHeight - textSize.height) / 2.0 + 0.5
-            )
-            attrText.draw(at: textPoint)
-            return true
-        }
-        img.isTemplate = false
-        return img
-    }
-
     private func setMenuBarTickerFrame(provider: TickerProvider, text: String) {
         guard let b = item.button else { return }
-        b.image = renderTickerPill(provider: provider, text: text)
-        b.imagePosition = .imageOnly
-        b.title = ""
-        b.attributedTitle = NSAttributedString(string: "")
+        b.image = providerIcon(for: provider)
+        b.imagePosition = .imageLeading
+        b.attributedTitle = NSAttributedString(string: " " + text, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        ])
     }
 
     private func playTicker(_ event: TickerEvent) {
