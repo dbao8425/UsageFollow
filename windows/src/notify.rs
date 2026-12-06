@@ -1,4 +1,4 @@
-//! Native Windows Toast Notifications for Usage Follow v2.7.4.
+//! Native Windows Toast Notifications for Usage Follow v2.7.5-beta-1.
 //! Alerts when any AI provider (Claude, Antigravity, Gemini, ChatGPT) reaches >= 80%, >= 95%,
 //! or resets to 0% / new `resets_at` cycle.
 //! Deduplicates per `(provider, account_id, scope, resets_at, threshold)` in `sync_state`.
@@ -109,6 +109,19 @@ impl NotificationService {
                         m.used_percent,
                         m.resets_at.as_deref(),
                     );
+                }
+                for grp in &st.quota_groups {
+                    for w in &grp.windows {
+                        let scope = format!("{} · {}", grp.name, w.label);
+                        self.check_quota(
+                            "Antigravity",
+                            acct_id,
+                            acct_label,
+                            &scope,
+                            w.used_percent,
+                            w.resets_at.as_deref(),
+                        );
+                    }
                 }
             }
         }

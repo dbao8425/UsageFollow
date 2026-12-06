@@ -1,4 +1,4 @@
-//! SQLite Database for Usage Follow v2.7.4.
+//! SQLite Database for Usage Follow v2.7.5-beta-1.
 //! Stores multi-account metadata, cross-device sync state, and detailed usage events
 //! (provider, account, model+version, effort, conversation_id/title, prompt_content,
 //! surface, 2-decimal percentages, event_uid, device_id, device_name, synced_at).

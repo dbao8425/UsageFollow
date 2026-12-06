@@ -209,6 +209,29 @@
       color: #b91c1c;
     }
     .btn-danger:hover { background: #fee2e2; }
+    .reload-banner {
+      display: none;
+      background: #fffbeb;
+      border: 1px solid #fcd34d;
+      border-radius: 10px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      color: #92400e;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    .reload-banner-text {
+      margin-bottom: 6px;
+    }
+    .btn-reload {
+      width: 100%;
+      border-color: #d97706;
+      background: #d97706;
+      color: #ffffff;
+      font-size: 11.5px;
+      padding: 5px 8px;
+    }
+    .btn-reload:hover { background: #b45309; }
     .footer-note {
       text-align: center;
       font-size: 10.5px;
@@ -220,7 +243,14 @@
 <body>
   <div class="header">
     <div class="title">Usage Follow Bridge · Gemini</div>
-    <span class="badge">v2.6.1-beta</span>
+    <span class="badge">v2.7.5-beta-1</span>
+  </div>
+
+  <div id="reloadBanner" class="reload-banner">
+    <div id="reloadBannerText" class="reload-banner-text">
+      Đã có bản Extension mới. Bấm bên dưới để tải lại trong trình duyệt.
+    </div>
+    <button id="openExtensionsBtn" type="button" class="btn-reload">Mở chrome://extensions</button>
   </div>
 
   <div class="card">

@@ -20,10 +20,10 @@ use sha2::{Digest, Sha256};
 use crate::db::UsageDatabase;
 use crate::storage;
 
-pub const CURRENT_VERSION: &str = "2.7.4";
-pub const CURRENT_EXTENSION_VERSION: &str = "2.7.4";
+pub const CURRENT_VERSION: &str = "2.7.5-beta-1";
+pub const CURRENT_EXTENSION_VERSION: &str = "2.7.5";
 const GITHUB_REPO: &str = "dbao8425/UsageFollow";
-const USER_AGENT: &str = "UsageFollow-Windows/2.7.4";
+const USER_AGENT: &str = "UsageFollow-Windows/2.7.5-beta-1";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

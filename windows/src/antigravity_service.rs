@@ -66,6 +66,7 @@ pub struct AgyQuotaWindow {
     pub used_percent: f64,
     pub remaining_percent: f64,
     pub reset_text: String,
+    pub resets_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,12 +104,25 @@ impl AntigravityState {
     }
 }
 
+#[derive(Default)]
+struct HookMetaCache {
+    last_model: Option<String>,
+    last_effort: Option<String>,
+    last_conv_id: Option<String>,
+    last_title: Option<String>,
+    last_prompt: Option<String>,
+    last_at: Option<DateTime<Local>>,
+    last_recorded_sig: Option<String>,
+    last_recorded_at: Option<DateTime<Local>>,
+}
+
 #[derive(Clone)]
 pub struct AntigravityService {
     pub state: Arc<Mutex<AntigravityState>>,
     pub db: Arc<Mutex<UsageDatabase>>,
     runtime_endpoint: Arc<Mutex<Option<(String, String)>>>,
     refresh_lock: Arc<Mutex<()>>,
+    hook_cache: Arc<Mutex<HookMetaCache>>,
     on_update: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
 }
 
@@ -175,6 +189,7 @@ impl AntigravityService {
             db,
             runtime_endpoint: Arc::new(Mutex::new(initial_runtime)),
             refresh_lock: Arc::new(Mutex::new(())),
+            hook_cache: Arc::new(Mutex::new(HookMetaCache::default())),
             on_update: Arc::new(Mutex::new(None)),
         }
     }
@@ -208,28 +223,88 @@ if ($raw) {
     try { $hook = $raw | ConvertFrom-Json } catch {}
 }
 
-$modelName = if ($hook -and $hook.modelName) { [string]$hook.modelName } else { "Antigravity Auto" }
-$convId = if ($hook -and $hook.conversationId) { [string]$hook.conversationId } else { $env:ANTIGRAVITY_CONVERSATION_ID }
-$prompt = if ($hook -and $hook.lastUserInput) { [string]$hook.lastUserInput } else { "" }
-$eventName = if ($hook -and $hook.hookEventName) { [string]$hook.hookEventName } else { "Stop" }
+function Get-StrProp($obj, [string[]]$names) {
+    if (-not $obj) { return $null }
+    foreach ($n in $names) {
+        $p = $obj.PSObject.Properties[$n]
+        if ($p -and $p.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($p.Value)) {
+            return $p.Value.Trim()
+        }
+    }
+    return $null
+}
+
+$eventName = Get-StrProp $hook @('hookEventName', 'event')
+if (-not $eventName) { $eventName = 'Stop' }
+
+$convId = Get-StrProp $hook @('conversationId', 'conversation_id')
+if (-not $convId -and $env:ANTIGRAVITY_CONVERSATION_ID) { $convId = $env:ANTIGRAVITY_CONVERSATION_ID.Trim() }
+
+$convTitle = Get-StrProp $hook @('conversationTitle', 'conversation_title', 'title')
+$prompt = Get-StrProp $hook @('prompt', 'user_prompt', 'message', 'lastUserInput')
+$rawModel = Get-StrProp $hook @('modelName', 'model', 'model_name')
+$effort = Get-StrProp $hook @('effort')
+
+$tpath = Get-StrProp $hook @('transcript_path', 'transcriptPath')
+if ($tpath -and (Test-Path -LiteralPath $tpath)) {
+    try {
+        $lines = Get-Content -LiteralPath $tpath -Tail 120 -Encoding UTF8
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $line = [string]$lines[$i]
+            if (-not $line -or -not $line.TrimStart().StartsWith('{')) { continue }
+            $obj = $null
+            try { $obj = $line | ConvertFrom-Json } catch { continue }
+            if (-not $convTitle) {
+                $convTitle = Get-StrProp $obj @('conversationTitle', 'title', 'customTitle')
+            }
+            if (-not $rawModel) {
+                $rawModel = Get-StrProp $obj @('model', 'modelName', 'model_name')
+                if (-not $rawModel -and $obj.settings) { $rawModel = Get-StrProp $obj.settings @('model', 'modelName') }
+                if (-not $rawModel -and $obj.message) { $rawModel = Get-StrProp $obj.message @('model') }
+            }
+            if (-not $effort) {
+                $effort = Get-StrProp $obj @('effort', 'thinkingEffort', 'thinking_effort')
+                if (-not $effort -and $obj.settings) { $effort = Get-StrProp $obj.settings @('effort', 'thinkingEffort') }
+            }
+            if (-not $prompt) {
+                $role = Get-StrProp $obj @('role', 'type')
+                if ($role -and ($role.ToLowerInvariant() -in @('user', 'human'))) {
+                    $prompt = Get-StrProp $obj @('content', 'text', 'prompt')
+                    if (-not $prompt -and $obj.message) { $prompt = Get-StrProp $obj.message @('content') }
+                }
+            }
+            if ($rawModel -and $prompt -and $convTitle) { break }
+        }
+    } catch {}
+}
+
+$modelClean = $rawModel
+$effortClean = $effort
+if ($modelClean -and $modelClean -match '^(.*?)\s*\((High|Medium|Low|Extra High|Max|Minimal|Fast|Thinking|Auto|Standard)\)\s*$') {
+    $modelClean = $Matches[1].Trim()
+    if (-not $effortClean) { $effortClean = $Matches[2].Trim() }
+}
+if (-not $modelClean) { $modelClean = 'Antigravity Auto' }
+if (-not $effortClean) { $effortClean = 'Auto' }
 
 $payload = @{
-    provider = "Antigravity"
-    model = $modelName
-    effort = "Auto"
+    provider = 'Antigravity'
+    model = $modelClean
+    effort = $effortClean
     scope = $eventName
     conversation_id = $convId
+    conversation_title = $convTitle
     prompt_content = $prompt
-    surface = "Desktop App (Antigravity 2.0)"
+    surface = 'Desktop App (Antigravity 2.0)'
     antigravity_ls_address = $env:ANTIGRAVITY_LS_ADDRESS
     antigravity_csrf_token = $env:ANTIGRAVITY_CSRF_TOKEN
 } | ConvertTo-Json -Compress
 
 try {
-    Invoke-RestMethod -Uri "http://127.0.0.1:47821/api/ingest" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 2 | Out-Null
+    Invoke-RestMethod -Uri 'http://127.0.0.1:47821/api/ingest' -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 2 | Out-Null
 } catch {}
 
-Write-Output "{}"
+Write-Output '{}'
 "#;
         fs::write(&script_path, ps_body).map_err(|e| e.to_string())?;
 
@@ -246,6 +321,13 @@ Write-Output "{}"
         );
         let entry = serde_json::json!({
             "SessionStart": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }
+            ],
+            "UserPromptSubmit": [
                 {
                     "type": "command",
                     "command": cmd,
@@ -273,21 +355,24 @@ Write-Output "{}"
     pub fn ingest_hook_event(
         &self,
         model: Option<&str>,
+        effort: Option<&str>,
         scope: Option<&str>,
         conversation_id: Option<&str>,
+        conversation_title: Option<&str>,
         prompt_content: Option<&str>,
         surface_name: Option<&str>,
     ) {
-        let model_clean = model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Antigravity 2.0");
+        let raw_model = model.map(str::trim).unwrap_or("");
+        let raw_effort = effort.map(str::trim).unwrap_or("");
         let scope_clean = scope
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Stop");
-        let effort = extract_effort(model_clean);
         let conv_id = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let conv_title_in = conversation_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -300,7 +385,58 @@ Write-Output "{}"
             .filter(|s| !s.is_empty())
             .unwrap_or("Desktop App (Antigravity 2.0)");
 
-        let (account_id, account_label) = {
+        let mut cached_model: Option<String> = None;
+        let mut cached_conv_id: Option<String> = None;
+        let mut cached_title: Option<String> = None;
+        if let Ok(hc) = self.hook_cache.lock() {
+            let fresh = hc
+                .last_at
+                .map(|t| (Local::now() - t).num_seconds() < 300)
+                .unwrap_or(false);
+            if fresh {
+                cached_model = hc.last_model.clone();
+                cached_conv_id = hc.last_conv_id.clone();
+                cached_title = hc.last_title.clone();
+            }
+        }
+
+        let model_clean = if !raw_model.is_empty() && raw_model != "Antigravity Auto" {
+            raw_model.to_string()
+        } else {
+            cached_model.unwrap_or_else(|| {
+                if raw_model.is_empty() {
+                    "Antigravity".to_string()
+                } else {
+                    raw_model.to_string()
+                }
+            })
+        };
+        let effort_clean = if !raw_effort.is_empty() && raw_effort != "Auto" {
+            raw_effort.to_string()
+        } else {
+            extract_effort(&model_clean)
+        };
+
+        if let Ok(mut hc) = self.hook_cache.lock() {
+            if !model_clean.is_empty() && model_clean != "Antigravity" {
+                hc.last_model = Some(model_clean.clone());
+            }
+            if !effort_clean.is_empty() && effort_clean != "Auto" {
+                hc.last_effort = Some(effort_clean.clone());
+            }
+            if let Some(ref c) = conv_id {
+                hc.last_conv_id = Some(c.clone());
+            }
+            if let Some(ref t) = conv_title_in {
+                hc.last_title = Some(t.clone());
+            }
+            if let Some(ref p) = prompt {
+                hc.last_prompt = Some(p.clone());
+            }
+            hc.last_at = Some(Local::now());
+        }
+
+        let (account_id, account_label, cur_pct) = {
             let st = self.state.lock().ok();
             let id = st
                 .as_ref()
@@ -310,12 +446,50 @@ Write-Output "{}"
                 .as_ref()
                 .and_then(|s| s.active_account_label.clone())
                 .unwrap_or_else(|| "Antigravity 2.0 Desktop".to_string());
-            (id, label)
+            let max_m = st
+                .as_ref()
+                .and_then(|s| s.models.iter().map(|m| m.used_percent).reduce(f64::max));
+            let max_g = st.as_ref().and_then(|s| {
+                s.quota_groups
+                    .iter()
+                    .flat_map(|g| g.windows.iter())
+                    .map(|w| w.used_percent)
+                    .reduce(f64::max)
+            });
+            let cur = match (max_m, max_g) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0.0,
+            };
+            (id, label, cur)
         };
 
         let brain = read_latest_antigravity_brain_meta();
-        let conv_title = brain.as_ref().and_then(|b| b.conversation_title.clone());
+        let conv_title = conv_title_in
+            .or(cached_title)
+            .or_else(|| brain.as_ref().and_then(|b| b.conversation_title.clone()));
         let resolved_prompt = prompt.or_else(|| brain.and_then(|b| b.prompt_content));
+        let resolved_conv_id = conv_id.clone().or(cached_conv_id);
+
+        let has_prompt = resolved_prompt.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
+        let is_prompt_submit = scope_clean.eq_ignore_ascii_case("UserPromptSubmit");
+        let sig = format!(
+            "{}|{}",
+            resolved_conv_id.as_deref().unwrap_or(""),
+            resolved_prompt.as_deref().unwrap_or("")
+        );
+        let recently_logged = self
+            .hook_cache
+            .lock()
+            .map(|hc| {
+                hc.last_recorded_sig.as_deref() == Some(sig.as_str())
+                    && hc
+                        .last_recorded_at
+                        .map(|t| (Local::now() - t).num_seconds() < 10)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
 
         let (turn_count_5h, turn_count_7d) = if let Ok(db) = self.db.lock() {
             let _ = db.upsert_account(&AccountRecord {
@@ -328,23 +502,24 @@ Write-Output "{}"
                 created_at: Local::now().to_rfc3339(),
             });
 
-            if scope_clean.eq_ignore_ascii_case("Stop") || resolved_prompt.is_some() {
-                let count_5h = db.count_recent_events("Antigravity", &account_id, 5);
-                let old_p = (count_5h as f64).min(99.0);
-                let new_p = ((count_5h + 1) as f64).min(99.0);
+            if (has_prompt || is_prompt_submit) && !recently_logged {
+                if let Ok(mut hc) = self.hook_cache.lock() {
+                    hc.last_recorded_sig = Some(sig);
+                    hc.last_recorded_at = Some(Local::now());
+                }
                 let _ = db.record_event(NewUsageEvent {
                     provider: "Antigravity".to_string(),
                     account_id: account_id.clone(),
                     account_label: account_label.clone(),
-                    model: model_clean.to_string(),
-                    effort,
-                    scope: format!("Turn ({scope_clean})"),
-                    conversation_id: conv_id.clone(),
+                    model: model_clean.clone(),
+                    effort: effort_clean.clone(),
+                    scope: format!("AGY · {scope_clean}"),
+                    conversation_id: resolved_conv_id.clone(),
                     conversation_title: conv_title.clone(),
                     prompt_content: resolved_prompt.clone(),
                     surface: surface.to_string(),
-                    old_percent: old_p,
-                    new_percent: new_p,
+                    old_percent: cur_pct,
+                    new_percent: cur_pct,
                     resets_at: None,
                 });
             }
@@ -367,7 +542,7 @@ Write-Output "{}"
                 st.connection_mode = Some("Antigravity 2.0 Hook".to_string());
             }
             st.last_updated = Some(Local::now());
-            if let Some(cid) = conv_id {
+            if let Some(cid) = resolved_conv_id {
                 let title = conv_title
                     .or(resolved_prompt)
                     .unwrap_or_else(|| cid.clone());
@@ -907,8 +1082,8 @@ Write-Output "{}"
             };
 
             match query_cloud_account(&token, acct.email.clone()) {
-                Ok((email, plan, models)) => {
-                    match query_quota_groups(&token) {
+                Ok((email, plan, models, project_id)) => {
+                    match query_quota_groups(&token, project_id.as_deref()) {
                         Ok(groups) => {
                             if let Ok(mut st) = self.state.lock() {
                                 st.quota_note = if groups.is_empty() {
@@ -1720,34 +1895,73 @@ fn collect_quota_entries(
     match v {
         serde_json::Value::Object(map) => {
             let mut here = ctx.to_string();
-            for key in [
-                "displayName", "name", "id", "groupId", "bucketId", "windowType", "window",
-                "description", "label", "title", "type",
-            ] {
-                if let Some(s) = map.get(key).and_then(|x| x.as_str()) {
-                    here.push(' ');
-                    here.push_str(&s.to_lowercase());
+            for (key, val) in map {
+                if let Some(s) = val.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty()
+                        && t.len() <= 80
+                        && !key.eq_ignore_ascii_case("resetTime")
+                        && !key.eq_ignore_ascii_case("reset_time")
+                        && !key.eq_ignore_ascii_case("resetsAt")
+                        && !key.eq_ignore_ascii_case("resets_at")
+                        && !key.eq_ignore_ascii_case("resetAt")
+                        && !key.eq_ignore_ascii_case("reset_at")
+                        && !t.starts_with("http")
+                    {
+                        let low = t.to_lowercase();
+                        here.push(' ');
+                        here.push_str(&low);
+                        if low == "18000s" {
+                            here.push_str(" 5h");
+                        } else if low == "604800s" {
+                            here.push_str(" weekly");
+                        }
+                    }
+                } else if let Some(n) = val.as_i64() {
+                    let kl = key.to_lowercase();
+                    if kl.contains("second") || kl.contains("duration") || kl.contains("window") || kl.contains("period") || kl.contains("interval") {
+                        if (17_000..=19_000).contains(&n) {
+                            here.push_str(" 5h");
+                        } else if (600_000..=610_000).contains(&n) {
+                            here.push_str(" weekly");
+                        }
+                    }
                 }
             }
             let remaining = map
                 .get("remainingFraction")
+                .or_else(|| map.get("remaining_fraction"))
                 .and_then(|x| x.as_f64())
                 .or_else(|| {
                     map.get("usedFraction")
+                        .or_else(|| map.get("used_fraction"))
                         .and_then(|x| x.as_f64())
                         .map(|u| 1.0 - u)
                 })
                 .or_else(|| {
                     map.get("remainingPercent")
+                        .or_else(|| map.get("remaining_percent"))
                         .or_else(|| map.get("remainingPercentage"))
+                        .or_else(|| map.get("remaining_percentage"))
                         .and_then(|x| x.as_f64())
                         .map(|p| if p > 1.0 { p / 100.0 } else { p })
+                })
+                .or_else(|| {
+                    map.get("usedPercent")
+                        .or_else(|| map.get("used_percent"))
+                        .or_else(|| map.get("usedPercentage"))
+                        .or_else(|| map.get("used_percentage"))
+                        .and_then(|x| x.as_f64())
+                        .map(|p| 1.0 - (if p > 1.0 { p / 100.0 } else { p }))
                 });
             if let Some(rem) = remaining {
                 let reset = map
                     .get("resetTime")
+                    .or_else(|| map.get("reset_time"))
                     .or_else(|| map.get("resetsAt"))
+                    .or_else(|| map.get("resets_at"))
                     .or_else(|| map.get("resetAt"))
+                    .or_else(|| map.get("reset_at"))
                     .and_then(|x| x.as_str())
                     .map(str::to_string);
                 out.push((here.clone(), String::new(), rem.clamp(0.0, 1.0), reset));
@@ -1782,10 +1996,34 @@ pub fn parse_quota_groups(json: &serde_json::Value) -> Vec<AgyQuotaGroup> {
         } else {
             continue;
         };
-        let window_label = if ctx.contains("weekly") || ctx.contains("week") {
+        let window_label = if ctx.contains("weekly")
+            || ctx.contains("week")
+            || ctx.contains("7d")
+            || ctx.contains("7_day")
+            || ctx.contains("7 day")
+            || ctx.contains("7-day")
+        {
             "Weekly limit"
-        } else if ctx.contains("5h") || ctx.contains("5_hour") || ctx.contains("five") || ctx.contains("5 hour") || ctx.contains("hour") {
+        } else if ctx.contains("5h")
+            || ctx.contains("5hr")
+            || ctx.contains("5-hr")
+            || ctx.contains("5_hour")
+            || ctx.contains("five")
+            || ctx.contains("5 hour")
+            || ctx.contains("hour")
+            || ctx.contains("short")
+            || ctx.contains("session")
+            || ctx.contains("rolling")
+        {
             "5h limit"
+        } else if let Some(secs) = reset.as_deref().and_then(seconds_until_reset) {
+            if secs > 0 && secs <= 8 * 3600 {
+                "5h limit"
+            } else if secs >= 24 * 3600 {
+                "Weekly limit"
+            } else {
+                continue;
+            }
         } else {
             continue;
         };
@@ -1807,58 +2045,132 @@ pub fn parse_quota_groups(json: &serde_json::Value) -> Vec<AgyQuotaGroup> {
             used_percent: 100.0 - remaining_percent,
             remaining_percent,
             reset_text,
+            resets_at: reset,
         });
     }
 
     groups.sort_by_key(|g| if g.name.starts_with("Gemini") { 0 } else { 1 });
     for g in &mut groups {
-        g.windows.sort_by_key(|w| if w.label.starts_with("Weekly") { 0 } else { 1 });
+        g.windows.sort_by_key(|w| if w.label.starts_with("5h") { 0 } else { 1 });
     }
     groups
 }
 
-fn query_quota_groups(token: &str) -> Result<Vec<AgyQuotaGroup>, String> {
-    const BASES: [&str; 2] = [
-        "https://daily-cloudcode-pa.googleapis.com",
+fn seconds_until_reset(iso: &str) -> Option<i64> {
+    let dt = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
+    Some((dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
+}
+
+fn merge_quota_groups_with_models(
+    groups: &mut Vec<AgyQuotaGroup>,
+    models: &[AntigravityModelQuota],
+) {
+    for (group_name, is_gemini) in [
+        ("Gemini Models", true),
+        ("Claude and GPT models", false),
+    ] {
+        let mut best_model: Option<&AntigravityModelQuota> = None;
+        for m in models {
+            let low = m.label.to_lowercase();
+            let belongs = if is_gemini {
+                low.contains("gemini") || low.contains("gemma")
+            } else {
+                low.contains("claude")
+                    || low.contains("gpt")
+                    || low.contains("opus")
+                    || low.contains("sonnet")
+                    || low.contains("haiku")
+                    || low.contains("o1")
+                    || low.contains("o3")
+                    || low.contains("o4")
+            };
+            if belongs && best_model.map_or(true, |cur| m.used_percent > cur.used_percent) {
+                best_model = Some(m);
+            }
+        }
+        let Some(bm) = best_model else { continue };
+
+        let idx = match groups.iter().position(|g| g.name == group_name) {
+            Some(i) => i,
+            None => {
+                groups.push(AgyQuotaGroup {
+                    name: group_name.to_string(),
+                    windows: Vec::new(),
+                });
+                groups.len() - 1
+            }
+        };
+        if !groups[idx].windows.iter().any(|w| w.label == "5h limit") {
+            groups[idx].windows.push(AgyQuotaWindow {
+                label: "5h limit".to_string(),
+                used_percent: bm.used_percent,
+                remaining_percent: bm.remaining_percent,
+                reset_text: bm.reset_text.clone(),
+                resets_at: bm.resets_at.clone(),
+            });
+        }
+    }
+
+    groups.sort_by_key(|g| if g.name.starts_with("Gemini") { 0 } else { 1 });
+    for g in groups {
+        g.windows.sort_by_key(|w| if w.label.starts_with("5h") { 0 } else { 1 });
+    }
+}
+
+fn query_quota_groups(token: &str, project_id: Option<&str>) -> Result<Vec<AgyQuotaGroup>, String> {
+    const BASES: [&str; 3] = [
         "https://cloudcode-pa.googleapis.com",
+        "https://daily-cloudcode-pa.googleapis.com",
+        "https://daily-cloudcode-pa.sandbox.googleapis.com",
     ];
     const AGENTS: [&str; 2] = ["antigravity/hub/2.38.0", "antigravity"];
+
+    let mut bodies = vec![serde_json::json!({})];
+    if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+        bodies.push(serde_json::json!({ "project": pid.trim() }));
+    }
 
     let mut quota_project: Option<String> = None;
     let mut last_err = String::new();
     let mut last_raw = String::new();
     for base in BASES {
         for agent in AGENTS {
-            let url = format!("{base}/v1internal:retrieveUserQuotaSummary");
-            let req = ureq::post(&url)
-                .set("Authorization", &format!("Bearer {token}"))
-                .set("Content-Type", "application/json")
-                .set("User-Agent", agent)
-                .timeout(Duration::from_secs(15));
-            let req = if let Some(p) = quota_project.as_deref() {
-                req.set("X-Goog-User-Project", p)
-            } else {
-                req
-            };
-            match req.send_json(serde_json::json!({})) {
-                Ok(r) => {
-                    let json = r
-                        .into_json::<serde_json::Value>()
-                        .map_err(|e| format!("Lỗi đọc JSON hạn mức: {e}"))?;
-                    let groups = parse_quota_groups(&json);
-                    if !groups.is_empty() {
-                        return Ok(groups);
+            for body in &bodies {
+                let url = format!("{base}/v1internal:retrieveUserQuotaSummary");
+                let req = ureq::post(&url)
+                    .set("Authorization", &format!("Bearer {token}"))
+                    .set("Content-Type", "application/json")
+                    .set("User-Agent", agent)
+                    .timeout(Duration::from_secs(15));
+                let req = if let Some(p) = quota_project.as_deref() {
+                    req.set("X-Goog-User-Project", p)
+                } else {
+                    req
+                };
+                match req.send_json(body.clone()) {
+                    Ok(r) => {
+                        let json = r
+                            .into_json::<serde_json::Value>()
+                            .map_err(|e| format!("Lỗi đọc JSON hạn mức: {e}"))?;
+                        let _ = std::fs::write(
+                            storage::app_data_dir().join("agy_quota_debug.json"),
+                            serde_json::to_string_pretty(&json).unwrap_or_default(),
+                        );
+                        let groups = parse_quota_groups(&json);
+                        if !groups.is_empty() {
+                            return Ok(groups);
+                        }
+                        last_raw = json.to_string().chars().take(300).collect();
                     }
-                    last_raw = json.to_string().chars().take(300).collect();
-                }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let body = resp.into_string().unwrap_or_default();
-                    if quota_project.is_none() && is_quota_project_error(code, &body) {
-                        quota_project = run_gcloud_default_project();
+                    Err(ureq::Error::Status(code, resp)) => {
+                        let resp_body = resp.into_string().unwrap_or_default();
+                        if quota_project.is_none() && is_quota_project_error(code, &resp_body) {
+                            quota_project = run_gcloud_default_project();
+                        }
+                        last_err = format_cloud_http_error(code, &resp_body);
                     }
-                    last_err = format_cloud_http_error(code, &body);
+                    Err(e) => last_err = format!("Lỗi kết nối API hạn mức: {e}"),
                 }
-                Err(e) => last_err = format!("Lỗi kết nối API hạn mức: {e}"),
             }
         }
     }
@@ -1978,7 +2290,7 @@ fn cloud_post_json(
 fn query_cloud_account(
     token: &str,
     cached_email: Option<String>,
-) -> Result<(Option<String>, Option<AntigravityPlanInfo>, Vec<AntigravityModelQuota>), String> {
+) -> Result<(Option<String>, Option<AntigravityPlanInfo>, Vec<AntigravityModelQuota>, Option<String>), String> {
     const CLOUD_BASE_URLS: [&str; 2] = [
         "https://cloudcode-pa.googleapis.com",
         "https://daily-cloudcode-pa.sandbox.googleapis.com",
@@ -2058,7 +2370,7 @@ fn query_cloud_account(
         None
     };
 
-    Ok((email, plan, models))
+    Ok((email, plan, models, project_id))
 }
 
 fn parse_cloud_models(json: &serde_json::Value) -> Vec<AntigravityModelQuota> {

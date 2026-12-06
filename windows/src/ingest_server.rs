@@ -1,4 +1,4 @@
-//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.4.
+//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.5-beta-1.
 //! Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
 //! and runtime endpoint bridges from Antigravity 2.0 hooks.
 
@@ -115,7 +115,7 @@ fn handle_client(
             &mut stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","app":"UsageFollow","version":"2.7.4","extension_version":"2.7.4"}"#,
+            r#"{"status":"ok","app":"UsageFollow","version":"2.7.5-beta-1","extension_version":"2.7.5"}"#,
         );
         return;
     }
@@ -172,8 +172,10 @@ fn handle_client(
         } else if provider.eq_ignore_ascii_case("Antigravity") {
             agy_svc.ingest_hook_event(
                 payload.model.as_deref(),
+                payload.effort.as_deref(),
                 payload.scope.as_deref(),
                 payload.conversation_id.as_deref(),
+                payload.conversation_title.as_deref(),
                 payload.prompt_content.as_deref(),
                 payload.surface.as_deref(),
             );

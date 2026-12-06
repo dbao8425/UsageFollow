@@ -1003,7 +1003,35 @@ struct PopoverView: View {
 
                 Divider().opacity(0.35)
 
-                if let aMax = agyMax {
+                let agy5hWin = agyService.quotaGroups.flatMap(\.windows)
+                    .filter { $0.label.hasPrefix("5h") }
+                    .max(by: { $0.usedPercent < $1.usedPercent })
+                let agyWkWin = agyService.quotaGroups.flatMap(\.windows)
+                    .filter { $0.label.hasPrefix("Weekly") }
+                    .max(by: { $0.usedPercent < $1.usedPercent })
+                if agy5hWin != nil || agyWkWin != nil {
+                    if let w5 = agy5hWin {
+                        let sub5 = [resetText(w5.resetDate), "\(agyService.turnCount5h) lượt (5h)"]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · ")
+                        MetricBarRow(
+                            title: "Antigravity · Phiên 5h",
+                            percent: w5.usedPercent,
+                            resetLabel: sub5,
+                            badge: agyService.connectionMode
+                        )
+                    }
+                    if let ww = agyWkWin {
+                        let subW = [resetText(ww.resetDate), "\(agyService.turnCount7d) lượt (7d)"]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · ")
+                        MetricBarRow(
+                            title: "Antigravity · Hàng tuần (7d)",
+                            percent: ww.usedPercent,
+                            resetLabel: subW
+                        )
+                    }
+                } else if let aMax = agyMax {
                     let agySub = [resetText(agyNearestReset), "5h: \(agyService.turnCount5h) lượt · 7d: \(agyService.turnCount7d) lượt"]
                         .filter { !$0.isEmpty }
                         .joined(separator: " · ")

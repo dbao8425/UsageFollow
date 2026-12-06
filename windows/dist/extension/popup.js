@@ -6,16 +6,42 @@ let cachedState = {
   activeAccountKey: "default"
 };
 let selectedAccountKey = null;
+let autoSyncTriggeredOnOpen = false;
+
+function renderReloadBanner(pendingVersion) {
+  const banner = document.getElementById("reloadBanner");
+  const textEl = document.getElementById("reloadBannerText");
+  if (!banner || !textEl) return;
+
+  const currentVersion =
+    (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "";
+  if (pendingVersion && pendingVersion !== currentVersion) {
+    textEl.textContent = `Extension v${pendingVersion} đã sẵn sàng trên máy (hiện tại v${currentVersion}). Bấm để mở trang quản lý và tải lại.`;
+    banner.style.display = "block";
+  } else {
+    banner.style.display = "none";
+  }
+}
 
 async function checkHealth() {
   const dotEl = document.getElementById("connDot");
   const connEl = document.getElementById("connStatus");
   try {
-    const res = await fetch(HEALTH_URL);
+    const res = await fetch(HEALTH_URL, { cache: "no-store" });
     if (res.ok) {
       dotEl.className = "dot ok";
-      connEl.textContent = "Đã kết nối UsageFollow.exe";
+      connEl.textContent = "Đã kết nối Usage Follow";
       connEl.className = "status-ok";
+      const data = await res.json().catch(() => null);
+      const remoteExtVer =
+        data && typeof data.extension_version === "string"
+          ? data.extension_version.trim()
+          : "";
+      const currentVer =
+        (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "";
+      if (remoteExtVer && remoteExtVer !== currentVer) {
+        sendBg({ type: "UF_CHECK_HEALTH" });
+      }
     } else {
       dotEl.className = "dot err";
       connEl.textContent = `Lỗi HTTP ${res.status}`;
@@ -23,7 +49,7 @@ async function checkHealth() {
     }
   } catch {
     dotEl.className = "dot err";
-    connEl.textContent = "Chưa mở UsageFollow.exe";
+    connEl.textContent = "Chưa mở Usage Follow";
     connEl.className = "status-err";
   }
 }
@@ -102,8 +128,11 @@ async function loadState() {
     "lastAccount",
     "lastModel",
     "lastEffort",
-    "lastError"
+    "lastError",
+    "pendingManualReloadVersion"
   ]);
+
+  renderReloadBanner(data.pendingManualReloadVersion || null);
 
   cachedState = {
     showOverlay: data.showOverlay !== false,
@@ -115,6 +144,26 @@ async function loadState() {
 
   populateAccountSelect(cachedState.accountUsage, cachedState.activeAccountKey);
   renderStats();
+
+  if (!autoSyncTriggeredOnOpen) {
+    autoSyncTriggeredOnOpen = true;
+    const entry =
+      (cachedState.accountUsage && cachedState.accountUsage[selectedAccountKey]) || null;
+    const realUsage = entry && entry.realUsage ? entry.realUsage : null;
+    const hasRealPct =
+      realUsage &&
+      (typeof realUsage.five_hour_percent === "number" ||
+        typeof realUsage.seven_day_percent === "number");
+    const isStale = !realUsage || Date.now() - (realUsage.updatedAt || 0) >= 5 * 60_000;
+    if (!hasRealPct || isStale) {
+      sendBg({
+        type: "GEMINI_TRIGGER_USAGE_SYNC",
+        force: false,
+        accountKey: selectedAccountKey || "default",
+        allowTabFallback: false
+      });
+    }
+  }
 
   const lastEl = document.getElementById("lastSync");
   if (data.lastSyncAt) {
@@ -156,20 +205,51 @@ document.getElementById("showOverlay").addEventListener("change", async (e) => {
   setActionFeedback(checked ? "Đã bật Widget nổi trên Gemini Web." : "Đã tắt Widget nổi.");
 });
 
-document.getElementById("openUsageBtn").addEventListener("click", () => {
-  chrome.tabs.create({ url: "https://gemini.google.com/usage" });
+async function resolveUsageUrlForSelectedAccount() {
+  const entry =
+    (cachedState.accountUsage && cachedState.accountUsage[selectedAccountKey]) || null;
+  if (entry && entry.authUserIndex !== undefined && entry.authUserIndex !== null && String(entry.authUserIndex).trim() !== "") {
+    return `https://gemini.google.com/u/${encodeURIComponent(String(entry.authUserIndex).trim())}/usage`;
+  }
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab && activeTab.url) {
+      const m = activeTab.url.match(/https:\/\/gemini\.google\.com\/u\/(\d+)(?:\/|\?|$)/i);
+      if (m) return `https://gemini.google.com/u/${m[1]}/usage`;
+    }
+  } catch (_) {}
+  const email = (entry && entry.email) || (selectedAccountKey && selectedAccountKey.includes("@") ? selectedAccountKey : null);
+  if (email) {
+    return `https://gemini.google.com/usage?authuser=${encodeURIComponent(email)}`;
+  }
+  return "https://gemini.google.com/usage";
+}
+
+document.getElementById("openUsageBtn").addEventListener("click", async () => {
+  const url = await resolveUsageUrlForSelectedAccount();
+  chrome.tabs.create({ url });
 });
 
 document.getElementById("syncBtn").addEventListener("click", async () => {
   setActionFeedback("Đang đồng bộ...");
+  await sendBg({
+    type: "GEMINI_TRIGGER_USAGE_SYNC",
+    force: true,
+    accountKey: selectedAccountKey || "default",
+    allowTabFallback: true
+  });
   const res = await sendBg({ type: "GEMINI_SYNC_HEARTBEAT" });
   await checkHealth();
   await loadState();
   setActionFeedback(
     res && res.ok
-      ? "Đã đồng bộ thành công về UsageFollow.exe."
-      : "Chưa kết nối được UsageFollow.exe."
+      ? "Đã đồng bộ thành công về Usage Follow."
+      : "Chưa kết nối được Usage Follow."
   );
+});
+
+document.getElementById("openExtensionsBtn").addEventListener("click", () => {
+  chrome.tabs.create({ url: "chrome://extensions" });
 });
 
 document.getElementById("resetBtn").addEventListener("click", async () => {
@@ -190,7 +270,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     changes.activeAccountKey ||
     changes.lastSyncAt ||
     changes.lastHeartbeatAt ||
-    changes.lastSyncOk
+    changes.lastSyncOk ||
+    changes.pendingManualReloadVersion
   ) {
     loadState();
   }

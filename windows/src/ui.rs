@@ -303,7 +303,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.4 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.7.5-beta-1 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 
@@ -783,7 +783,7 @@ impl Component for MainWindow {
                     self.tab = ActiveTab::ChatGpt;
                 } else if label.starts_with("Lịch sử") {
                     self.tab = ActiveTab::History;
-                } else {
+                } else if label.starts_with("Tổng quan") {
                     self.tab = ActiveTab::Overview;
                 }
             }
@@ -1092,7 +1092,11 @@ impl Component for MainWindow {
                 self.reload_snapshot();
             }
             WinMsg::OpenSettings => {
-                self.tab = ActiveTab::Settings;
+                if self.tab == ActiveTab::Settings {
+                    self.tab = ActiveTab::Overview;
+                } else {
+                    self.tab = ActiveTab::Settings;
+                }
             }
             WinMsg::SetUpdateChannel(ch) => {
                 self.services.updater.set_channel(ch);
@@ -1399,30 +1403,51 @@ impl Component for MainWindow {
             _ => "Antigravity".to_string(),
         };
 
-        let tabs = SelectorBar::new()
-            .on_selected_text_changed(context.callback(|v: Option<Rc<str>>| {
-                WinMsg::TabChanged(v.map(|s| s.to_string()).unwrap_or_default())
-            }))
-            .items((
-                SelectorBarItem::new()
-                    .text("Tổng quan")
-                    .is_selected(self.tab == ActiveTab::Overview),
-                SelectorBarItem::new()
-                    .text(&claude_tab_label)
-                    .is_selected(self.tab == ActiveTab::Claude),
-                SelectorBarItem::new()
-                    .text(&agy_tab_label)
-                    .is_selected(self.tab == ActiveTab::Antigravity),
-                SelectorBarItem::new()
-                    .text("Gemini")
-                    .is_selected(self.tab == ActiveTab::Gemini),
-                SelectorBarItem::new()
-                    .text("ChatGPT")
-                    .is_selected(self.tab == ActiveTab::ChatGpt),
-                SelectorBarItem::new()
-                    .text("Lịch sử")
-                    .is_selected(self.tab == ActiveTab::History),
-            ));
+        let nav_bar: View = if self.tab == ActiveTab::Settings {
+            Grid::new()
+                .grid_row(1)
+                .columns([GridLength::Auto, GridLength::STAR])
+                .column_spacing(10.0)
+                .children((
+                    Button::new()
+                        .content("← Quay lại")
+                        .on_click(context.message(WinMsg::TabChanged("Tổng quan".to_string()))),
+                    TextBlock::new()
+                        .grid_column(1)
+                        .text("Cài đặt ứng dụng")
+                        .font_size(14.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .into()
+        } else {
+            SelectorBar::new()
+                .grid_row(1)
+                .on_selected_text_changed(context.callback(|v: Option<Rc<str>>| {
+                    WinMsg::TabChanged(v.map(|s| s.to_string()).unwrap_or_default())
+                }))
+                .items((
+                    SelectorBarItem::new()
+                        .text("Tổng quan")
+                        .is_selected(self.tab == ActiveTab::Overview),
+                    SelectorBarItem::new()
+                        .text(&claude_tab_label)
+                        .is_selected(self.tab == ActiveTab::Claude),
+                    SelectorBarItem::new()
+                        .text(&agy_tab_label)
+                        .is_selected(self.tab == ActiveTab::Antigravity),
+                    SelectorBarItem::new()
+                        .text("Gemini")
+                        .is_selected(self.tab == ActiveTab::Gemini),
+                    SelectorBarItem::new()
+                        .text("ChatGPT")
+                        .is_selected(self.tab == ActiveTab::ChatGpt),
+                    SelectorBarItem::new()
+                        .text("Lịch sử")
+                        .is_selected(self.tab == ActiveTab::History),
+                ))
+                .into()
+        };
 
         let mut sections: Vec<View> = Vec::new();
 
@@ -1539,7 +1564,7 @@ impl Component for MainWindow {
                 GridLength::STAR,
                 GridLength::Auto,
             ])
-            .children((header, tabs.grid_row(1), body, footer));
+            .children((header, nav_bar, body, footer));
 
         root.into()
     }
@@ -1759,7 +1784,40 @@ impl MainWindow {
         }
 
         // Antigravity in unified card
-        if let Some(m) = &agy_max_model {
+        let agy_groups = agy_opt.map(|a| a.quota_groups.as_slice()).unwrap_or(&[]);
+        let mut agy_5h_win: Option<&crate::antigravity_service::AgyQuotaWindow> = None;
+        let mut agy_wk_win: Option<&crate::antigravity_service::AgyQuotaWindow> = None;
+        for g in agy_groups {
+            for w in &g.windows {
+                if w.label.starts_with("5h") {
+                    if agy_5h_win.map_or(true, |cur| w.used_percent > cur.used_percent) {
+                        agy_5h_win = Some(w);
+                    }
+                } else if w.label.starts_with("Weekly") {
+                    if agy_wk_win.map_or(true, |cur| w.used_percent > cur.used_percent) {
+                        agy_wk_win = Some(w);
+                    }
+                }
+            }
+        }
+        if agy_5h_win.is_some() || agy_wk_win.is_some() {
+            if let Some(w5) = agy_5h_win {
+                let reset = if w5.reset_text.is_empty() {
+                    format!("5h: {agy_5h_turns} lượt")
+                } else {
+                    format!("{} · {agy_5h_turns} lượt", w5.reset_text)
+                };
+                unified_items.push(metric_row("Antigravity · Phiên 5 giờ", w5.used_percent, &reset));
+            }
+            if let Some(ww) = agy_wk_win {
+                let reset = if ww.reset_text.is_empty() {
+                    format!("7d: {agy_7d_turns} lượt")
+                } else {
+                    format!("{} · {agy_7d_turns} lượt", ww.reset_text)
+                };
+                unified_items.push(metric_row("Antigravity · Hàng tuần (7d)", ww.used_percent, &reset));
+            }
+        } else if let Some(m) = &agy_max_model {
             let label = if m.effort.is_empty() {
                 format!("Antigravity · {}", m.label)
             } else {

@@ -4,10 +4,19 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
-## [2.7.4] - 2026-12-06
+## [2.7.5-beta-1] - 2026-12-06
 
 ### Fixed
-- **macOS Antigravity refresh deadlock**: `runCmd` đọc output trước khi chờ tiến trình (và có timeout 8s), tránh treo khi `ps -ax` vượt bộ đệm pipe 64 KB làm Antigravity luôn "Ngoại tuyến" và không hiện % 5h/7d.
+- **macOS Antigravity refresh deadlock**: `runCmd` đọc output trước khi chờ tiến trình (timeout 8s), tránh treo khi `ps -ax` vượt bộ đệm pipe 64 KB khiến Antigravity luôn "Ngoại tuyến" và không hiện % 5h/7d.
+
+### Changed
+- **Windows**: nâng cấp `antigravity_service.rs` (hook `.ps1` đọc `transcript_path`, `HookMetaCache`), `ui.rs`, `notify.rs`, `ingest_server.rs`.
+- **Extension (v2.7.5)**: cập nhật `background.js`, `content_gemini.js`, `popup.html/js`.
+- **macOS**: cập nhật `Views.swift`.
+
+---
+
+## [2.7.4] - 2026-12-06
 
 ### Changed
 - **macOS Menu Bar Native Ticker**:

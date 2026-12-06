@@ -1,14 +1,117 @@
 importScripts("usage_math.js");
 
 const INGEST_URL = "http://127.0.0.1:47821/api/ingest";
+const HEALTH_URL = "http://127.0.0.1:47821/api/health";
 const HEARTBEAT_ALARM = "uf_gemini_sync_heartbeat";
 const REAL_USAGE_SYNC_INTERVAL_MS = 5 * 60_000;
+const AUTO_RELOAD_COOLDOWN_MS = 5 * 60_000;
 
 let opQueue = Promise.resolve();
 let bgUsageTabId = null;
 let bgUsageCloseTimer = null;
 let bgUsageLastAttemptAt = 0;
 let bgUsageInFlight = false;
+let healthCheckInFlight = false;
+
+function normalizeVersionCore(ver) {
+  if (!ver || typeof ver !== "string") return "";
+  return ver.trim().replace(/^v/i, "").split("-")[0].trim();
+}
+
+function compareVersions(a, b) {
+  const coreA = normalizeVersionCore(a);
+  const coreB = normalizeVersionCore(b);
+  if (!coreA || !coreB) return 0;
+  const partsA = coreA.split(".").map((n) => parseInt(n, 10));
+  const partsB = coreB.split(".").map((n) => parseInt(n, 10));
+  if (partsA.some(Number.isNaN) || partsB.some(Number.isNaN)) {
+    return coreA === coreB ? 0 : coreA > coreB ? 1 : -1;
+  }
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const x = partsA[i] || 0;
+    const y = partsB[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  return 0;
+}
+
+async function checkAppHealthAndAutoReload() {
+  if (healthCheckInFlight) return { ok: true, skipped: "in_flight" };
+  healthCheckInFlight = true;
+  try {
+    const res = await fetch(HEALTH_URL, { cache: "no-store" });
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = await res.json().catch(() => null);
+    const remoteExtVersion =
+      data && typeof data.extension_version === "string"
+        ? data.extension_version.trim()
+        : "";
+    if (!remoteExtVersion) {
+      return { ok: true, reloaded: false };
+    }
+
+    const manifest = chrome.runtime.getManifest ? chrome.runtime.getManifest() : {};
+    const localVersion = (manifest && manifest.version) || "";
+    const cmp = compareVersions(remoteExtVersion, localVersion);
+
+    if (cmp <= 0) {
+      const st = await chrome.storage.local.get(["pendingManualReloadVersion"]);
+      if (st.pendingManualReloadVersion) {
+        await chrome.storage.local.set({ pendingManualReloadVersion: null });
+      }
+      return { ok: true, reloaded: false, localVersion, remoteExtVersion };
+    }
+
+    // Remote extension_version is strictly newer than current manifest version.
+    const now = Date.now();
+    const st = await chrome.storage.local.get([
+      "lastAutoReloadForVersion",
+      "lastAutoReloadAt"
+    ]);
+    const alreadyTriedForVersion = st.lastAutoReloadForVersion === remoteExtVersion;
+    const withinCooldown =
+      typeof st.lastAutoReloadAt === "number" &&
+      now - st.lastAutoReloadAt < AUTO_RELOAD_COOLDOWN_MS;
+
+    if (alreadyTriedForVersion || withinCooldown) {
+      // Reload already ran for this version (or within 5-min cooldown) and version
+      // did not change (e.g. non-fixed folder or permission prompt required).
+      await chrome.storage.local.set({
+        pendingManualReloadVersion: remoteExtVersion
+      });
+      return {
+        ok: true,
+        reloaded: false,
+        pendingManualReload: true,
+        localVersion,
+        remoteExtVersion
+      };
+    }
+
+    // Persist guard BEFORE calling chrome.runtime.reload() so we reload at most once per version.
+    await chrome.storage.local.set({
+      lastAutoReloadForVersion: remoteExtVersion,
+      lastAutoReloadAt: now,
+      pendingManualReloadVersion: null
+    });
+
+    try {
+      chrome.runtime.reload();
+    } catch (_) {
+      await chrome.storage.local.set({
+        pendingManualReloadVersion: remoteExtVersion
+      });
+      return { ok: false, pendingManualReload: true };
+    }
+    return { ok: true, reloaded: true, remoteExtVersion };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  } finally {
+    healthCheckInFlight = false;
+  }
+}
 
 function closeBgUsageTab() {
   if (bgUsageCloseTimer) {
@@ -48,9 +151,67 @@ function parseUsageSectionFromText(text, headingRegex, stopRegex) {
   return { percent, resetText };
 }
 
-async function tryFetchGeminiUsageSilent() {
+function extractAuthUserIndexFromUrl(url) {
+  if (!url || typeof url !== "string") return null;
+  const m = url.match(/https:\/\/gemini\.google\.com\/u\/(\d+)(?:\/|\?|$)/i);
+  return m ? m[1] : null;
+}
+
+function buildGeminiUsageUrl({ authUserIndex = null, email = null, bg = false } = {}) {
+  let base = "https://gemini.google.com/usage";
+  const params = new URLSearchParams();
+  if (authUserIndex !== null && authUserIndex !== undefined && String(authUserIndex).trim() !== "") {
+    base = `https://gemini.google.com/u/${encodeURIComponent(String(authUserIndex).trim())}/usage`;
+  } else if (email && typeof email === "string" && email.includes("@")) {
+    params.set("authuser", email.trim());
+  }
+  if (bg) {
+    params.set("uf_bg", "1");
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+async function resolveGeminiUsageTarget(hint = {}) {
+  let authUserIndex = hint.authUserIndex ?? null;
+  let email = hint.email ?? null;
+
+  const data = await chrome.storage.local.get(["accountUsage", "activeAccountKey"]);
+  const accountUsage = data.accountUsage || {};
+  const targetKey = hint.accountKey || data.activeAccountKey || "default";
+  const entry = accountUsage[targetKey] || null;
+
+  if (entry) {
+    if (!email && entry.email) email = entry.email;
+    if (authUserIndex === null && entry.authUserIndex !== undefined && entry.authUserIndex !== null) {
+      authUserIndex = entry.authUserIndex;
+    }
+  }
+
+  // If no explicit accountKey was requested, check the active Gemini tab's /u/N/ path
+  if (authUserIndex === null) {
+    try {
+      const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+      const activeTab = tabs.find((t) => t.active && t.url && !/\/usage(?:\/|\?|$)/.test(t.url))
+        || tabs.find((t) => t.url && !/\/usage(?:\/|\?|$)/.test(t.url));
+      if (activeTab && activeTab.url) {
+        const idx = extractAuthUserIndexFromUrl(activeTab.url);
+        if (idx !== null) authUserIndex = idx;
+      }
+    } catch (_) {}
+  }
+
+  return { authUserIndex, email };
+}
+
+async function tryFetchGeminiUsageSilent(target = {}) {
   try {
-    const res = await fetch("https://gemini.google.com/usage", {
+    const usageUrl = buildGeminiUsageUrl({
+      authUserIndex: target.authUserIndex,
+      email: target.email,
+      bg: false
+    });
+    const res = await fetch(usageUrl, {
       credentials: "include",
       cache: "no-store"
     });
@@ -112,17 +273,56 @@ async function tryFetchGeminiUsageSilent() {
   }
 }
 
-async function openBackgroundUsageTab() {
+async function tryHiddenIframeInGeminiTab(target = {}) {
+  try {
+    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    const candidates = tabs.filter(
+      (t) => typeof t.id === "number" && t.url && !/\/(?:u\/\d+\/)?usage(?:\/|\?|$)/.test(t.url)
+    );
+    if (candidates.length === 0) {
+      return { ok: false, reason: "no_gemini_tab" };
+    }
+    const desiredIdx =
+      target.authUserIndex !== null && target.authUserIndex !== undefined
+        ? String(target.authUserIndex).trim()
+        : null;
+    candidates.sort((a, b) => {
+      const aMatch = desiredIdx && extractAuthUserIndexFromUrl(a.url) === desiredIdx ? 1 : 0;
+      const bMatch = desiredIdx && extractAuthUserIndexFromUrl(b.url) === desiredIdx ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      return (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    });
+    for (const tab of candidates) {
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, {
+          type: "UF_SYNC_USAGE_IFRAME",
+          authUserIndex: target.authUserIndex ?? null
+        });
+        if (res && res.ok) {
+          return { ok: true, method: "hidden_iframe", tabId: tab.id };
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return { ok: false, reason: "iframe_unavailable" };
+}
+
+async function openBackgroundUsageTab(target = {}) {
   closeBgUsageTab();
   try {
+    const usageUrl = buildGeminiUsageUrl({
+      authUserIndex: target.authUserIndex,
+      email: target.email,
+      bg: true
+    });
     const tab = await chrome.tabs.create({
-      url: "https://gemini.google.com/usage?uf_bg=1",
+      url: usageUrl,
       active: false
     });
     if (tab && typeof tab.id === "number") {
       bgUsageTabId = tab.id;
-      bgUsageCloseTimer = setTimeout(closeBgUsageTab, 9000);
-      return { ok: true, method: "bg_tab", tabId: tab.id };
+      bgUsageCloseTimer = setTimeout(closeBgUsageTab, 15_000);
+      return { ok: true, method: "bg_tab", tabId: tab.id, url: usageUrl };
     }
   } catch (err) {
     return { ok: false, error: String(err) };
@@ -130,7 +330,7 @@ async function openBackgroundUsageTab() {
   return { ok: false };
 }
 
-async function triggerGeminiUsageSync(force = false) {
+async function triggerGeminiUsageSync(force = false, hint = {}) {
   const now = Date.now();
   if (bgUsageInFlight) return { ok: true, skipped: "in_flight" };
   if (!force && now - bgUsageLastAttemptAt < 15_000) {
@@ -139,11 +339,22 @@ async function triggerGeminiUsageSync(force = false) {
   bgUsageInFlight = true;
   bgUsageLastAttemptAt = now;
   try {
-    const fetchRes = await tryFetchGeminiUsageSilent();
+    await chrome.storage.local.set({ lastRealUsageAttemptAt: now });
+    const target = await resolveGeminiUsageTarget(hint);
+    const fetchRes = await tryFetchGeminiUsageSilent(target);
     if (fetchRes.ok) {
       return fetchRes;
     }
-    return await openBackgroundUsageTab();
+    const iframeRes = await tryHiddenIframeInGeminiTab(target);
+    if (iframeRes.ok) {
+      return iframeRes;
+    }
+    // Never pop a visible tab automatically; only fall back to a background tab
+    // when the user explicitly clicked "Đồng bộ" and no Gemini tab is open.
+    if (hint && hint.allowTabFallback) {
+      return await openBackgroundUsageTab(target);
+    }
+    return { ok: true, skipped: "no_gemini_tab_for_iframe" };
   } finally {
     bgUsageInFlight = false;
   }
@@ -176,14 +387,27 @@ function ensureAlarm() {
 chrome.runtime.onInstalled.addListener(() => {
   ensureDefaults();
   ensureAlarm();
+  checkAppHealthAndAutoReload();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureDefaults();
   ensureAlarm();
+  checkAppHealthAndAutoReload();
 });
 
 ensureAlarm();
+checkAppHealthAndAutoReload();
+
+function sanitizeConversationTitle(title) {
+  if (!title || typeof title !== "string") return null;
+  const cleaned = title.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (/^(?:google\s+)?gemini$|^cách sử dụng$|^mức sử dụng$|^hạn mức$|^usage(?:\s+limit)?$|^google one$/i.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
 
 function buildIngestPayload(meta, stats, overrides = {}) {
   const email =
@@ -196,6 +420,14 @@ function buildIngestPayload(meta, stats, overrides = {}) {
       : email
         ? `Google One (${email})`
         : "Gemini Web (Google One)";
+  const convId =
+    overrides.conversation_id !== undefined
+      ? overrides.conversation_id
+      : (meta && meta.conversation_id) || null;
+  const rawTitle =
+    overrides.conversation_title !== undefined
+      ? overrides.conversation_title
+      : (meta && meta.conversation_title) || null;
 
   return {
     provider: "Gemini",
@@ -204,8 +436,8 @@ function buildIngestPayload(meta, stats, overrides = {}) {
     model: (meta && meta.model) || "Gemini Web",
     effort: (meta && meta.effort) || "Auto",
     scope: overrides.scope || (meta && meta.scope) || "Google One / Web",
-    conversation_id: (meta && meta.conversation_id) || null,
-    conversation_title: (meta && meta.conversation_title) || null,
+    conversation_id: convId,
+    conversation_title: sanitizeConversationTitle(rawTitle),
     prompt_content:
       overrides.prompt_content !== undefined
         ? overrides.prompt_content
@@ -258,7 +490,7 @@ async function postIngest(payload, isPromptEvent) {
       lastSyncOk: false,
       lastIngestAt: nowMs,
       lastHeartbeatAt: nowStr,
-      lastError: "Không kết nối được UsageFollow.exe (127.0.0.1:47821)"
+      lastError: "Không kết nối được Usage Follow (127.0.0.1:47821)"
     });
     return { ok: false, error: String(err) };
   }
@@ -344,7 +576,9 @@ async function handleRealUsageEvent(rawPayload) {
   closeBgUsageTab();
 
   const ingestPayload = buildIngestPayload(meta, stats, {
-    scope: "UsageSync",
+    scope: "Sync",
+    conversation_id: null,
+    conversation_title: null,
     prompt_content: null
   });
   const res = await postIngest(ingestPayload, false);
@@ -393,7 +627,7 @@ async function handlePromptEvent(rawPayload) {
     effort: rawPayload.effort || "Auto",
     scope: rawPayload.scope || "Google One / Web",
     conversation_id: rawPayload.conversation_id || null,
-    conversation_title: rawPayload.conversation_title || null,
+    conversation_title: sanitizeConversationTitle(rawPayload.conversation_title),
     prompt_content: rawPayload.prompt_content || null,
     surface: rawPayload.surface || "Web (Gemini)",
     limit_hit: Boolean(rawPayload.limit_hit || stats.is_limit_active),
@@ -403,12 +637,8 @@ async function handlePromptEvent(rawPayload) {
   await chrome.storage.local.set({
     accountUsage,
     activeAccountKey: accountKey,
-    lastAccountMeta: meta,
-    lastRealUsageSyncAt: now
+    lastAccountMeta: meta
   });
-
-  // Close background /usage tab immediately once real % has been scraped
-  closeBgUsageTab();
 
   const ingestPayload = buildIngestPayload(meta, stats);
   const res = await postIngest(ingestPayload, true);
@@ -477,7 +707,9 @@ async function handleSyncHeartbeat(rawPayload, forceMetaFromStorageOnly = false)
     model: incoming.model || storedMeta.model || "Gemini Web",
     effort: incoming.effort || storedMeta.effort || "Auto",
     conversation_id: incoming.conversation_id ?? storedMeta.conversation_id ?? null,
-    conversation_title: incoming.conversation_title ?? storedMeta.conversation_title ?? null,
+    conversation_title: sanitizeConversationTitle(
+      incoming.conversation_title ?? storedMeta.conversation_title ?? null
+    ),
     surface: incoming.surface || storedMeta.surface || "Web (Gemini)",
     limit_hit: Boolean(incoming.limit_hit || stats.is_limit_active),
     limit_message: incoming.limit_message || stats.limit_message || null
@@ -486,12 +718,8 @@ async function handleSyncHeartbeat(rawPayload, forceMetaFromStorageOnly = false)
   await chrome.storage.local.set({
     accountUsage,
     activeAccountKey: accountKey,
-    lastAccountMeta: meta,
-    lastRealUsageSyncAt: now
+    lastAccountMeta: meta
   });
-
-  // Close background /usage tab immediately once real % has been scraped
-  closeBgUsageTab();
 
   const ingestPayload = buildIngestPayload(meta, stats, {
     scope: "Sync",
@@ -527,17 +755,25 @@ async function handleResetUsage(targetKey) {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (!alarm || alarm.name !== HEARTBEAT_ALARM) return;
   enqueue(async () => {
+    await checkAppHealthAndAutoReload();
     const data = await chrome.storage.local.get([
       "lastIngestAt",
       "lastRealUsageSyncAt",
+      "lastRealUsageAttemptAt",
       "activeAccountKey",
       "lastAccountMeta"
     ]);
-    if (!data.activeAccountKey && !data.lastAccountMeta) return;
     const now = Date.now();
-    if (now - (data.lastRealUsageSyncAt || 0) >= REAL_USAGE_SYNC_INTERVAL_MS) {
+    const lastUsageCheck = Math.max(
+      data.lastRealUsageSyncAt || 0,
+      data.lastRealUsageAttemptAt || 0
+    );
+    if (now - lastUsageCheck >= REAL_USAGE_SYNC_INTERVAL_MS) {
       await triggerGeminiUsageSync(false);
-    } else if (now - (data.lastIngestAt || 0) >= 28_000) {
+    } else if (
+      (data.activeAccountKey || data.lastAccountMeta) &&
+      now - (data.lastIngestAt || 0) >= 28_000
+    ) {
       await handleSyncHeartbeat(null, true);
     }
   });
@@ -553,25 +789,62 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
+  const senderIdx = extractAuthUserIndexFromUrl(sender && sender.tab ? sender.tab.url : null);
 
   if (msg.type === "GEMINI_TRIGGER_USAGE_SYNC") {
-    enqueue(() => triggerGeminiUsageSync(Boolean(msg.force)))
+    const hint = {
+      authUserIndex: msg.authUserIndex ?? senderIdx,
+      email: msg.accountEmail ?? null,
+      accountKey: msg.accountKey ?? null,
+      allowTabFallback: Boolean(msg.allowTabFallback)
+    };
+    enqueue(() => triggerGeminiUsageSync(Boolean(msg.force), hint))
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
 
   if (msg.type === "GEMINI_REAL_USAGE") {
-    enqueue(() => handleRealUsageEvent(msg.payload || {}))
+    const payload = { ...(msg.payload || {}) };
+    if (payload.auth_user_index === undefined && senderIdx !== null) {
+      payload.auth_user_index = senderIdx;
+    }
+    enqueue(async () => {
+      const res = await handleRealUsageEvent(payload);
+      if (payload.auth_user_index !== null && payload.auth_user_index !== undefined && res && res.accountKey) {
+        const st = await chrome.storage.local.get(["accountUsage"]);
+        const au = st.accountUsage || {};
+        if (au[res.accountKey]) {
+          au[res.accountKey].authUserIndex = String(payload.auth_user_index);
+          await chrome.storage.local.set({ accountUsage: au });
+        }
+      }
+      return res;
+    })
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
 
   if (msg.type === "GEMINI_PROMPT_EVENT") {
-    enqueue(() => handlePromptEvent(msg.payload || {}))
+    const payload = { ...(msg.payload || {}) };
+    if (payload.auth_user_index === undefined && senderIdx !== null) {
+      payload.auth_user_index = senderIdx;
+    }
+    enqueue(async () => {
+      const res = await handlePromptEvent(payload);
+      if (payload.auth_user_index !== null && payload.auth_user_index !== undefined && res && res.accountKey) {
+        const st = await chrome.storage.local.get(["accountUsage"]);
+        const au = st.accountUsage || {};
+        if (au[res.accountKey]) {
+          au[res.accountKey].authUserIndex = String(payload.auth_user_index);
+          await chrome.storage.local.set({ accountUsage: au });
+        }
+      }
+      return res;
+    })
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
@@ -593,6 +866,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "GEMINI_RESET_USAGE") {
     enqueue(() => handleResetUsage(msg.accountKey || null))
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === "UF_CHECK_HEALTH") {
+    checkAppHealthAndAutoReload()
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
