@@ -1,4 +1,4 @@
-# Usage Follow (v2.7.0)
+# Usage Follow (v2.7.4)
 
 **Usage Follow** là ứng dụng theo dõi hạn mức sử dụng AI đa nền tảng (**Windows** & **macOS**) cho **Claude**, **Antigravity**, **Gemini** và **ChatGPT** với thiết kế native, độ chính xác **2 chữ số thập phân (`0.00%`)**, lưu trữ **SQLite**, **đồng bộ đa thiết bị qua Google Drive**, **tự động cập nhật 0-click** và **thông báo cảnh báo hạn mức gốc của hệ điều hành**.
 
@@ -19,7 +19,7 @@
   - Hỗ trợ **Antigravity 2.0 Desktop** với dual CSRF headers (`X-Codeium-Csrf-Token` / `X-Antigravity-Csrf-Token`), fallback `ConversationService/ListConversations`, cài đặt **1-click hook** (`~/.gemini/antigravity/usage_follow_bridge.ps1`), thống kê số lượt **5h / 7d**, **Prompt Credits**, hạn mức từng model kèm nhãn **Effort** và hội thoại gần đây.
 - **Gemini** *(Pool tách biệt hoàn toàn với Antigravity)*:
   - Quản lý **nhiều tài khoản Gemini** độc lập với Antigravity, hiển thị thanh tiến trình thống nhất **Phiên 5 giờ (`5h`)** và **Hàng tuần (`7d`)** kèm đồng hồ đếm ngược reset, số lượt prompt `5h / 7d`, model gần nhất, effort và cảnh báo giới hạn.
-  - **Chrome/Edge Companion Bridge (`extension/` v2.7.0)**: Tự động lấy `%` thực tế từ `gemini.google.com/usage` (quét ngầm + hỗ trợ đa tài khoản `/u/N/usage`), hiển thị **Floating Mini-Overlay** kéo-thả trực tiếp trên trang Gemini (tự thích ứng Light/Dark), đồng bộ về Local Receiver (`127.0.0.1:47821`) và **tự nạp lại 0-click (`chrome.runtime.reload()`)** khi app cập nhật bản mới.
+  - **Chrome/Edge Companion Bridge (`extension/` v2.7.4)**: Tự động lấy `%` thực tế từ `gemini.google.com/usage` (quét ngầm + hỗ trợ đa tài khoản `/u/N/usage`), hiển thị **Floating Mini-Overlay** kéo-thả trực tiếp trên trang Gemini (tự thích ứng Light/Dark), đồng bộ về Local Receiver (`127.0.0.1:47821`) và **tự nạp lại 0-click (`chrome.runtime.reload()`)** khi app cập nhật bản mới.
   - Hỗ trợ kiểm tra model qua **Gemini API Key** (tùy chọn).
 - **ChatGPT**:
   - Theo dõi hạn mức tài khoản ChatGPT song song cùng Claude, Antigravity và Gemini, ghi nhận lịch sử tiêu thụ và bắn cảnh báo ngưỡng hạn mức.
@@ -67,7 +67,8 @@
 │   ├── v2.0.0/              # Usage Follow v2.0.0 (Windows & macOS)
 │   ├── v2.5.0/              # Usage Follow v2.5.0 / v2.5.1 (Windows & macOS)
 │   ├── v2.6.0/              # Usage Follow v2.6.0 (Windows, macOS & Chrome/Edge Extension)
-│   └── v2.7.0/              # Usage Follow v2.7.0 (Cross-Device Sync, Auto-Updater, Notifications)
+│   ├── v2.7.0/              # Usage Follow v2.7.0 (Cross-Device Sync, Auto-Updater, Notifications)
+│   └── v2.7.4/              # Usage Follow v2.7.4 (bản mới nhất: Windows & macOS, Extension)
 ├── README.md
 └── CHANGELOG.md
 ```
@@ -85,7 +86,7 @@ cd windows
 
 ### Chrome / Edge Extension (`extension/`) — Gemini Usage Monitor & Auto-Tracking
 1. Mở `chrome://extensions` (hoặc `edge://extensions`) và bật **Developer mode**.
-2. Chọn **Load unpacked** -> trỏ tới thư mục extension cố định (mở nhanh bằng nút **"Mở thư mục Extension"** trong tab Gemini của app, hoặc `releases/v2.7.0/extension/`).
+2. Chọn **Load unpacked** -> trỏ tới thư mục extension cố định (mở nhanh bằng nút **"Mở thư mục Extension"** trong tab Gemini của app, hoặc `releases/v2.7.4/extension/`).
    - Extension tự động quét ngầm `%` thực tế từ `gemini.google.com/usage`, hiển thị **Floating Mini-Overlay** kéo-thả trên `gemini.google.com`, đồng bộ về `http://127.0.0.1:47821` và tự reload 0-click khi app cập nhật bản mới.
 
 ### macOS
