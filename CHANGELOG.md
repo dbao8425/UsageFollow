@@ -4,6 +4,14 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.4] - 2026-12-06
+
+### Changed
+- **macOS Menu Bar Native Ticker**:
+  - Xóa nền capsule tối (vùng đệm) trên thanh menu macOS; `[Logo AI] + text` nay hiển thị trực tiếp gọn gàng trên thanh menu gốc của macOS với tự động tương phản Light/Dark (giữ nguyên nhịp 3.0 giây/mốc và icon `stopwatch` ở trạng thái chờ).
+
+---
+
 ## [2.7.3] - 2026-12-06
 
 ### Added

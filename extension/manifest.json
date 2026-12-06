@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Usage Follow Bridge (Gemini Web / Google One)",
-  "version": "2.7.3", "version_name": "2.7.3",
+  "version": "2.7.4", "version_name": "2.7.4",
   "description": "Tự động đồng bộ % sử dụng thực tế từ Gemini Web (gemini.google.com/usage) & Claude Web (claude.ai) về app Usage Follow.",
   "permissions": ["storage", "alarms", "tabs"],
   "host_permissions": [
