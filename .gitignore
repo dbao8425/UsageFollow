@@ -33,3 +33,7 @@ desktop.ini
 **/.DS_Store
 # Chrome-generated
 **/extension/_metadata/
+
+# Internal AI-session notes (never publish)
+HANDOFF.md
+PLAN-*.md
