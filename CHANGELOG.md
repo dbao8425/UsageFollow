@@ -4,6 +4,17 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.5-beta-2] - 2026-12-11
+
+### Fixed
+- **macOS thoát khi ngủ/gập máy**: tắt Automatic/Sudden Termination (Info.plist + `ProcessInfo`), bỏ qua SIGPIPE và đặt `SO_NOSIGPIPE`, vòng `accept` tự dựng lại socket thay vì dừng vĩnh viễn, xử lý `willSleep`/`didWake` (restart ingest server, refresh provider), log vòng đời tại `~/Library/Logs/UsageFollow.log`. Thêm `macos/install_keepalive.sh` (tuỳ chọn) để tự mở lại app nếu bị hệ thống kết thúc.
+- **Extension Gemini**: lấy hạn mức nền bằng offscreen document, không cần mở trang Usage; đồng bộ ngay khi máy dậy (`chrome.idle`). Popup hiển thị phương thức và lỗi đồng bộ gần nhất.
+
+### Removed
+- Mở tab nền khi bấm "Đồng bộ" (extension không bao giờ tạo tab để đồng bộ nữa), hàm `fetch('/usage')` không còn hoạt động.
+
+---
+
 ## [2.7.5-beta-1] - 2026-12-06
 
 ### Fixed

@@ -27,3 +27,9 @@ desktop.ini
 # Keep release snapshots & binaries tracked
 !releases/
 !releases/**
+
+# macOS
+.DS_Store
+**/.DS_Store
+# Chrome-generated
+**/extension/_metadata/
