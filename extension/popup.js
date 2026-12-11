@@ -129,6 +129,7 @@ async function loadState() {
     "lastModel",
     "lastEffort",
     "lastError",
+    "lastUsageSyncResult",
     "pendingManualReloadVersion"
   ]);
 
@@ -159,13 +160,16 @@ async function loadState() {
       sendBg({
         type: "GEMINI_TRIGGER_USAGE_SYNC",
         force: false,
-        accountKey: selectedAccountKey || "default",
-        allowTabFallback: false
+        accountKey: selectedAccountKey || "default"
       });
     }
   }
 
   const lastEl = document.getElementById("lastSync");
+  const usageRes = data.lastUsageSyncResult;
+  const methodNote = usageRes
+    ? ` · /usage: ${usageRes.ok ? "OK (" + (usageRes.method || "?") + ")" : "chưa lấy được (" + (usageRes.reason || "?") + ")"} lúc ${new Date(usageRes.at).toLocaleTimeString()}`
+    : "";
   if (data.lastSyncAt) {
     if (data.lastSyncOk === false) {
       lastEl.textContent = `Lỗi đồng bộ (${data.lastHeartbeatAt || data.lastSyncAt}): ${data.lastError || "Không xác định"}`;
@@ -178,6 +182,7 @@ async function loadState() {
         ? `Heartbeat lỗi (${data.lastHeartbeatAt}): ${data.lastError || "Không xác định"}`
         : `Đã đồng bộ lúc ${data.lastHeartbeatAt}`;
   }
+  if (methodNote) lastEl.textContent += methodNote;
 }
 
 function setActionFeedback(msg) {
@@ -235,8 +240,7 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
   await sendBg({
     type: "GEMINI_TRIGGER_USAGE_SYNC",
     force: true,
-    accountKey: selectedAccountKey || "default",
-    allowTabFallback: true
+    accountKey: selectedAccountKey || "default"
   });
   const res = await sendBg({ type: "GEMINI_SYNC_HEARTBEAT" });
   await checkHealth();

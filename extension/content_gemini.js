@@ -222,8 +222,7 @@
         type: "GEMINI_TRIGGER_USAGE_SYNC",
         force,
         authUserIndex: extractAuthUserIndex(),
-        accountEmail: extractGoogleEmail(),
-        allowTabFallback: false
+        accountEmail: extractGoogleEmail()
       });
     } catch (_) {}
   }

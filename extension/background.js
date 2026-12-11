@@ -7,8 +7,7 @@ const REAL_USAGE_SYNC_INTERVAL_MS = 5 * 60_000;
 const AUTO_RELOAD_COOLDOWN_MS = 5 * 60_000;
 
 let opQueue = Promise.resolve();
-let bgUsageTabId = null;
-let bgUsageCloseTimer = null;
+let offscreenWaiter = null;
 let bgUsageLastAttemptAt = 0;
 let bgUsageInFlight = false;
 let healthCheckInFlight = false;
@@ -113,44 +112,6 @@ async function checkAppHealthAndAutoReload() {
   }
 }
 
-function closeBgUsageTab() {
-  if (bgUsageCloseTimer) {
-    clearTimeout(bgUsageCloseTimer);
-    bgUsageCloseTimer = null;
-  }
-  if (bgUsageTabId !== null) {
-    const id = bgUsageTabId;
-    bgUsageTabId = null;
-    try {
-      chrome.tabs.remove(id, () => {
-        void chrome.runtime.lastError;
-      });
-    } catch (_) {}
-  }
-}
-
-function parseUsageSectionFromText(text, headingRegex, stopRegex) {
-  const m = headingRegex.exec(text);
-  if (!m) return null;
-  let slice = text.slice(m.index, m.index + 320);
-  if (stopRegex) {
-    const rest = slice.slice(m[0].length);
-    const stop = stopRegex.exec(rest);
-    if (stop) {
-      slice = slice.slice(0, m[0].length + stop.index);
-    }
-  }
-  const pctMatch =
-    slice.match(/(?:Đã sử dụng|Used)\s*(\d+(?:[.,]\d+)?)\s*%/i) ||
-    slice.match(/(\d+(?:[.,]\d+)?)\s*%/i);
-  if (!pctMatch) return null;
-  const percent = parseFloat((pctMatch[1] || pctMatch[0]).replace(",", "."));
-  if (!Number.isFinite(percent)) return null;
-  const resetMatch = slice.match(/(Đặt lại[^<"\r\n\\]*|Resets[^<"\r\n\\]*)/i);
-  const resetText = resetMatch ? resetMatch[1].trim() : "";
-  return { percent, resetText };
-}
-
 function extractAuthUserIndexFromUrl(url) {
   if (!url || typeof url !== "string") return null;
   const m = url.match(/https:\/\/gemini\.google\.com\/u\/(\d+)(?:\/|\?|$)/i);
@@ -204,75 +165,6 @@ async function resolveGeminiUsageTarget(hint = {}) {
   return { authUserIndex, email };
 }
 
-async function tryFetchGeminiUsageSilent(target = {}) {
-  try {
-    const usageUrl = buildGeminiUsageUrl({
-      authUserIndex: target.authUserIndex,
-      email: target.email,
-      bg: false
-    });
-    const res = await fetch(usageUrl, {
-      credentials: "include",
-      cache: "no-store"
-    });
-    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
-    const html = await res.text();
-    if (!html) return { ok: false, reason: "empty" };
-
-    // 1. Try rendered/SSR HTML text (strip scripts/styles/tags)
-    const visibleText = html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, "\n")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/[ \t]+/g, " ");
-
-    let current = parseUsageSectionFromText(
-      visibleText,
-      /(Mức sử dụng hiện tại|Current usage)/i,
-      /(Hạn mức hằng tuần|Weekly limit)/i
-    );
-    let weekly = parseUsageSectionFromText(
-      visibleText,
-      /(Hạn mức hằng tuần|Weekly limit)/i,
-      null
-    );
-
-    // 2. Fallback scan on raw HTML (in case strings are embedded in AF_initDataCallback)
-    if (!current && !weekly) {
-      const unescaped = html.replace(/\\u0026/g, "&").replace(/\\n/g, "\n");
-      current = parseUsageSectionFromText(
-        unescaped,
-        /(Mức sử dụng hiện tại|Current usage)/i,
-        /(Hạn mức hằng tuần|Weekly limit)/i
-      );
-      weekly = parseUsageSectionFromText(
-        unescaped,
-        /(Hạn mức hằng tuần|Weekly limit)/i,
-        null
-      );
-    }
-
-    if (!current && !weekly) {
-      return { ok: false, reason: "spa_client_rendered" };
-    }
-
-    const emailMatch = html.match(/["']([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})["']/i);
-    const payload = {
-      account_email: emailMatch ? emailMatch[1].trim() : null,
-      five_hour_percent: current ? current.percent : null,
-      five_hour_reset_text: current ? current.resetText : "",
-      seven_day_percent: weekly ? weekly.percent : null,
-      seven_day_reset_text: weekly ? weekly.resetText : "",
-      surface: "Web (Gemini)"
-    };
-    await handleRealUsageEvent(payload);
-    return { ok: true, method: "fetch" };
-  } catch (err) {
-    return { ok: false, reason: String(err) };
-  }
-}
-
 async function tryHiddenIframeInGeminiTab(target = {}) {
   try {
     const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
@@ -307,27 +199,74 @@ async function tryHiddenIframeInGeminiTab(target = {}) {
   return { ok: false, reason: "iframe_unavailable" };
 }
 
-async function openBackgroundUsageTab(target = {}) {
-  closeBgUsageTab();
+const OFFSCREEN_URL = "offscreen.html";
+
+async function hasOffscreenDocument() {
   try {
-    const usageUrl = buildGeminiUsageUrl({
-      authUserIndex: target.authUserIndex,
-      email: target.email,
-      bg: true
+    const ctx = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)]
     });
-    const tab = await chrome.tabs.create({
-      url: usageUrl,
-      active: false
-    });
-    if (tab && typeof tab.id === "number") {
-      bgUsageTabId = tab.id;
-      bgUsageCloseTimer = setTimeout(closeBgUsageTab, 15_000);
-      return { ok: true, method: "bg_tab", tabId: tab.id, url: usageUrl };
-    }
-  } catch (err) {
-    return { ok: false, error: String(err) };
+    return ctx.length > 0;
+  } catch (_) {
+    return false;
   }
-  return { ok: false };
+}
+
+async function closeOffscreenDocument() {
+  try {
+    if (await hasOffscreenDocument()) await chrome.offscreen.closeDocument();
+  } catch (_) {}
+}
+
+// Invisible fallback when no Gemini tab is open: load /usage in an offscreen document
+// (never a tab or window). The content script inside that frame scrapes and reports
+// via GEMINI_REAL_USAGE, which resolves `offscreenWaiter`.
+async function tryOffscreenUsage(target = {}) {
+  if (!chrome.offscreen) return { ok: false, reason: "offscreen_unsupported" };
+  await closeOffscreenDocument();
+  const usageUrl = buildGeminiUsageUrl({
+    authUserIndex: target.authUserIndex,
+    email: target.email,
+    bg: true
+  });
+  const done = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      offscreenWaiter = null;
+      resolve({ ok: false, reason: "offscreen_timeout" });
+    }, 20_000);
+    offscreenWaiter = (res) => {
+      clearTimeout(timer);
+      offscreenWaiter = null;
+      resolve(res);
+    };
+  });
+  try {
+    await chrome.offscreen.createDocument({
+      url: `${OFFSCREEN_URL}?src=${encodeURIComponent(usageUrl)}`,
+      reasons: ["IFRAME_SCRIPTING"],
+      justification: "Read Gemini usage page silently (no visible tab)."
+    });
+    return await done;
+  } catch (err) {
+    offscreenWaiter = null;
+    return { ok: false, reason: String(err) };
+  } finally {
+    await closeOffscreenDocument();
+  }
+}
+
+async function recordSyncResult(res) {
+  try {
+    await chrome.storage.local.set({
+      lastUsageSyncResult: {
+        at: Date.now(),
+        ok: Boolean(res && res.ok && !res.skipped),
+        method: (res && res.method) || null,
+        reason: (res && (res.reason || res.skipped || res.error)) || null
+      }
+    });
+  } catch (_) {}
 }
 
 async function triggerGeminiUsageSync(force = false, hint = {}) {
@@ -341,20 +280,12 @@ async function triggerGeminiUsageSync(force = false, hint = {}) {
   try {
     await chrome.storage.local.set({ lastRealUsageAttemptAt: now });
     const target = await resolveGeminiUsageTarget(hint);
-    const fetchRes = await tryFetchGeminiUsageSilent(target);
-    if (fetchRes.ok) {
-      return fetchRes;
-    }
-    const iframeRes = await tryHiddenIframeInGeminiTab(target);
-    if (iframeRes.ok) {
-      return iframeRes;
-    }
-    // Never pop a visible tab automatically; only fall back to a background tab
-    // when the user explicitly clicked "Đồng bộ" and no Gemini tab is open.
-    if (hint && hint.allowTabFallback) {
-      return await openBackgroundUsageTab(target);
-    }
-    return { ok: true, skipped: "no_gemini_tab_for_iframe" };
+    // 1) hidden iframe inside an already-open Gemini tab
+    let res = await tryHiddenIframeInGeminiTab(target);
+    // 2) invisible offscreen document (no tab/window is ever created)
+    if (!res.ok) res = await tryOffscreenUsage(target);
+    await recordSyncResult(res);
+    return res;
   } finally {
     bgUsageInFlight = false;
   }
@@ -779,16 +710,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   });
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === bgUsageTabId) {
-    bgUsageTabId = null;
-    if (bgUsageCloseTimer) {
-      clearTimeout(bgUsageCloseTimer);
-      bgUsageCloseTimer = null;
-    }
-  }
-});
-
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
   const senderIdx = extractAuthUserIndexFromUrl(sender && sender.tab ? sender.tab.url : null);
@@ -797,8 +718,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const hint = {
       authUserIndex: msg.authUserIndex ?? senderIdx,
       email: msg.accountEmail ?? null,
-      accountKey: msg.accountKey ?? null,
-      allowTabFallback: Boolean(msg.allowTabFallback)
+      accountKey: msg.accountKey ?? null
     };
     enqueue(() => triggerGeminiUsageSync(Boolean(msg.force), hint))
       .then(sendResponse)
@@ -813,6 +733,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     enqueue(async () => {
       const res = await handleRealUsageEvent(payload);
+      if (offscreenWaiter && sender && !sender.tab) {
+        offscreenWaiter({ ok: true, method: "offscreen" });
+      }
       if (payload.auth_user_index !== null && payload.auth_user_index !== undefined && res && res.accountKey) {
         const st = await chrome.storage.local.get(["accountUsage"]);
         const au = st.accountUsage || {};
@@ -880,3 +803,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   return false;
 });
+
+
+// After the machine wakes / user returns, refresh immediately instead of waiting for the next alarm.
+try {
+  chrome.idle.setDetectionInterval(60);
+  chrome.idle.onStateChanged.addListener((state) => {
+    if (state === "active") {
+      ensureAlarm();
+      enqueue(() => triggerGeminiUsageSync(true));
+    }
+  });
+} catch (_) {}

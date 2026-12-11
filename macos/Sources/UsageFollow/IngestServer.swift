@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.5-beta-1 on macOS.
+/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.5-beta-2 on macOS.
 /// Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
 /// and runtime endpoint bridges from Antigravity 2.0 hooks.
 @MainActor
@@ -58,13 +58,18 @@ final class IngestServer: ObservableObject {
         self.agyService = agyService
         self.running = true
 
+        // A dead peer must never kill the process with SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
+
+        let myGen = generation.bump()
         queue.async { [weak self] in
-            self?.runAcceptLoop()
+            self?.runAcceptLoop(generation: myGen)
         }
     }
 
     func stop() {
         running = false
+        _ = generation.bump()
         if listenFD >= 0 {
             close(listenFD)
             listenFD = -1
@@ -72,49 +77,92 @@ final class IngestServer: ObservableObject {
         isListening = false
     }
 
-    private nonisolated func runAcceptLoop() {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
+    /// Rebuilds the listener (used after system wake).
+    func restart() {
+        guard let db, let claudeService, let geminiService, let agyService else { return }
+        stop()
+        start(db: db, claudeService: claudeService, geminiService: geminiService, agyService: agyService)
+    }
 
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    /// Thread-safe generation counter: a loop exits as soon as it is no longer current.
+    private final class Generation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func bump() -> Int { lock.lock(); defer { lock.unlock() }; value += 1; return value }
+        func current() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+    }
+    private let generation = Generation()
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = Self.port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    private nonisolated func runAcceptLoop(generation myGen: Int) {
+        // Outer loop: re-create the listening socket if it ever fails (e.g. after sleep/wake).
+        while generation.current() == myGen {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                Thread.sleep(forTimeInterval: 1)
+                continue
             }
-        }
-        guard bindRes == 0, Darwin.listen(fd, 32) == 0 else {
-            close(fd)
-            Task { @MainActor [weak self] in self?.isListening = false }
-            return
-        }
 
-        Task { @MainActor [weak self] in
-            self?.listenFD = fd
-            self?.isListening = true
-        }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        while true {
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = Self.port.bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+            let bindRes = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.accept(fd, $0, &clientLen)
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
+            guard bindRes == 0, Darwin.listen(fd, 32) == 0 else {
+                close(fd)
+                Task { @MainActor [weak self] in self?.isListening = false }
+                Thread.sleep(forTimeInterval: 2)
+                continue
             }
-            queue.async { [weak self] in
-                self?.handleClient(fd: clientFD)
+
+            Task { @MainActor [weak self] in
+                guard let self, self.generation.current() == myGen else { return }
+                self.listenFD = fd
+                self.isListening = true
+            }
+
+            while generation.current() == myGen {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(fd, $0, &clientLen)
+                    }
+                }
+                if clientFD < 0 {
+                    if generation.current() != myGen { break }
+                    // Transient errors: keep accepting. Anything else: rebuild the socket.
+                    if errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EMFILE {
+                        if errno == EMFILE { Thread.sleep(forTimeInterval: 0.2) }
+                        continue
+                    }
+                    break
+                }
+                var one: Int32 = 1
+                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                queue.async { [weak self] in
+                    self?.handleClient(fd: clientFD)
+                }
+            }
+
+            if generation.current() == myGen {
+                // Socket failed on its own: close and retry.
+                close(fd)
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation.current() == myGen else { return }
+                    self.listenFD = -1
+                    self.isListening = false
+                }
+                Thread.sleep(forTimeInterval: 0.5)
             }
         }
     }
@@ -175,7 +223,7 @@ final class IngestServer: ObservableObject {
             Self.writeResponse(
                 fd: fd,
                 status: "200 OK",
-                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.5-beta-1","extension_version":"2.7.5","platform":"macos"}"#
+                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.5-beta-2","extension_version":"2.7.6","platform":"macos"}"#
             )
             return
         }
@@ -199,6 +247,9 @@ final class IngestServer: ObservableObject {
 
     private func dispatchPayload(_ p: IngestPayload) {
         lastEventAt = Date()
+        if p.five_hour_percent != nil || p.seven_day_percent != nil {
+            DiagLog.log("ingest real-usage provider=\(p.provider ?? "?") 5h=\(p.five_hour_percent.map { String($0) } ?? "-") 7d=\(p.seven_day_percent.map { String($0) } ?? "-")")
+        }
         let provider = (p.provider ?? "Gemini").trimmingCharacters(in: .whitespacesAndNewlines)
 
         if provider.caseInsensitiveCompare("Gemini") == .orderedSame {

@@ -47,7 +47,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self?.claudeService.addAccount(label: "Claude Web", rawKey: key)
     }
 
+    private var lifecycleActivity: NSObjectProtocol?
+
+    /// Menu-bar agent with no windows is a candidate for macOS Automatic/Sudden Termination
+    /// (especially around sleep). Opt out explicitly and keep the process "in use".
+    private func preventSystemTermination() {
+        ProcessInfo.processInfo.disableAutomaticTermination("Usage Follow menu bar agent")
+        ProcessInfo.processInfo.disableSuddenTermination()
+        lifecycleActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .automaticTerminationDisabled, .suddenTerminationDisabled],
+            reason: "Usage Follow tracks AI quota in the background"
+        )
+    }
+
+    private func observeSleepWake() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            DiagLog.log("willSleep")
+        }
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DiagLog.log("didWake")
+            Task { @MainActor [weak self] in await self?.handleWake() }
+        }
+    }
+
+    /// After wake: rebuild the local listener, then refresh providers once the network is back.
+    private func handleWake() async {
+        ingestServer.restart()
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        DiagLog.log("post-wake refresh (ingest listening=\(ingestServer.isListening))")
+        claudeService.refresh()
+        agyService.refresh()
+        geminiService.refresh()
+        chatgptService.refresh()
+        syncService.start()
+        if !ingestServer.isListening { ingestServer.restart() }
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        DiagLog.log("launch v\(UpdaterService.currentVersion)")
+        preventSystemTermination()
+        observeSleepWake()
         installMainMenu()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
@@ -103,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DiagLog.logSync("willTerminate")
         ingestServer.stop()
         updaterService.stop()
         syncService.stop()
