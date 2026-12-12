@@ -8,9 +8,12 @@ mod claude_code_log;
 mod crypto_utils;
 mod db;
 mod desktop_import;
+mod diag_log;
 mod gemini_service;
 mod ingest_server;
 mod notify;
+mod overview_stats;
+mod overview_ui;
 mod storage;
 mod surface;
 mod sync_service;
@@ -18,9 +21,18 @@ mod ui;
 mod updater;
 mod usage_service;
 
-use std::sync::{Arc, Mutex};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+    TranslateMessage, MSG, WM_POWERBROADCAST, WNDCLASSW,
+};
 
 use crate::antigravity_service::AntigravityService;
 use crate::chatgpt_service::ChatGptService;
@@ -31,7 +43,144 @@ use crate::sync_service::SyncService;
 use crate::updater::UpdaterService;
 use crate::usage_service::UsageService;
 
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+struct PowerRefreshCtx {
+    claude: UsageService,
+    agy: AntigravityService,
+    gemini: GeminiService,
+    chatgpt: ChatGptService,
+    notify: NotificationService,
+}
+
+static POWER_CTX: OnceLock<PowerRefreshCtx> = OnceLock::new();
+static LAST_RESUME_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn power_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_POWERBROADCAST {
+        match wparam {
+            PBT_APMSUSPEND => {
+                diag_log::log("power: system suspending (PBT_APMSUSPEND)");
+            }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                let kind = if wparam == PBT_APMRESUMESUSPEND {
+                    "PBT_APMRESUMESUSPEND"
+                } else {
+                    "PBT_APMRESUMEAUTOMATIC"
+                };
+                let now = unix_secs();
+                let prev = LAST_RESUME_EPOCH_SECS.swap(now, Ordering::SeqCst);
+                if now.saturating_sub(prev) >= 10 {
+                    diag_log::log(&format!(
+                        "power: system resumed ({kind}), ingest_listening={}, scheduling refresh in 4s",
+                        ingest_server::is_listening()
+                    ));
+                    thread::spawn(|| {
+                        thread::sleep(Duration::from_secs(4));
+                        if let Some(ctx) = POWER_CTX.get() {
+                            diag_log::log("power: running post-resume provider refresh");
+                            ctx.claude.refresh_blocking();
+                            ctx.agy.refresh_blocking();
+                            ctx.gemini.refresh_blocking();
+                            ctx.chatgpt.refresh_blocking();
+                            ctx.notify
+                                .evaluate_all(&ctx.claude, &ctx.agy, &ctx.gemini, &ctx.chatgpt);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Starts a hidden top-level Win32 window (not HWND_MESSAGE, which does not receive broadcasts)
+/// on a dedicated thread to listen for `WM_POWERBROADCAST` sleep/resume events.
+fn start_power_monitor(
+    claude: UsageService,
+    agy: AntigravityService,
+    gemini: GeminiService,
+    chatgpt: ChatGptService,
+    notify: NotificationService,
+) {
+    let _ = POWER_CTX.set(PowerRefreshCtx {
+        claude,
+        agy,
+        gemini,
+        chatgpt,
+        notify,
+    });
+    thread::spawn(|| unsafe {
+        let hinstance = GetModuleHandleW(null_mut());
+        let class_name: Vec<u16> = "UsageFollowPowerMonitor\0".encode_utf16().collect();
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(power_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null_mut(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            diag_log::log("power: failed to create hidden power monitor window");
+            return;
+        }
+        diag_log::log("power: WM_POWERBROADCAST listener active");
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
 fn main() {
+    // Handle toast "Tôi đã biết" URI activation (`usagefollow://ack?...`) and exit immediately.
+    if notify::handle_cli_protocol_if_present() {
+        return;
+    }
+
+    diag_log::log(&format!(
+        "app startup v{} (pid={})",
+        updater::CURRENT_VERSION,
+        std::process::id()
+    ));
+    notify::register_uri_protocol();
+
     let db = Arc::new(Mutex::new(UsageDatabase::open()));
     let claude_svc = UsageService::new(Arc::clone(&db));
     let agy_svc = AntigravityService::new(Arc::clone(&db));
@@ -46,6 +195,16 @@ fn main() {
         claude_svc.clone(),
         gemini_svc.clone(),
         agy_svc.clone(),
+        chatgpt_svc.clone(),
+        notify_svc.clone(),
+    );
+
+    start_power_monitor(
+        claude_svc.clone(),
+        agy_svc.clone(),
+        gemini_svc.clone(),
+        chatgpt_svc.clone(),
+        notify_svc.clone(),
     );
 
     updater_svc.start_background_loop();
@@ -62,7 +221,7 @@ fn main() {
             c.refresh_blocking();
             a.refresh_blocking();
             g.refresh_blocking();
-            cg.refresh_blocking();
+            cg.refresh_background_if_due();
             n.evaluate_all(&c, &a, &g, &cg);
             thread::sleep(Duration::from_secs(60));
         });
@@ -78,4 +237,6 @@ fn main() {
         notify_svc,
         db,
     );
+
+    diag_log::log("app exit");
 }

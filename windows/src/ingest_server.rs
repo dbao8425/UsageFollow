@@ -1,22 +1,27 @@
-//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.5-beta-1.
-//! Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
-//! and runtime endpoint bridges from Antigravity 2.0 hooks.
+//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.5-beta-3.
+//! Receives automatic events from the Companion Browser Extension (Gemini Web / Claude Web / ChatGPT Web),
+//! runtime endpoint bridges from Antigravity 2.0 hooks, and toast ack callbacks (`/api/ack`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::antigravity_service::AntigravityService;
+use crate::chatgpt_service::ChatGptService;
 use crate::db::UsageDatabase;
+use crate::diag_log;
 use crate::gemini_service::GeminiService;
+use crate::notify::NotificationService;
 use crate::usage_service::UsageService;
 
 pub const INGEST_ADDR: &str = "127.0.0.1:47821";
 static IS_LISTENING: AtomicBool = AtomicBool::new(false);
+static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_listening() -> bool {
     IS_LISTENING.load(Ordering::Relaxed)
@@ -49,25 +54,61 @@ struct IngestPayload {
     antigravity_csrf_token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AckPayload {
+    quota_id: String,
+    epoch: String,
+    threshold: f64,
+}
+
 pub fn start(
     _db: Arc<Mutex<UsageDatabase>>,
     claude_svc: UsageService,
     gemini_svc: GeminiService,
     agy_svc: AntigravityService,
+    chatgpt_svc: ChatGptService,
+    notify_svc: NotificationService,
 ) {
-    thread::spawn(move || {
-        let Ok(listener) = TcpListener::bind(INGEST_ADDR) else {
-            IS_LISTENING.store(false, Ordering::Relaxed);
-            return;
-        };
-        IS_LISTENING.store(true, Ordering::Relaxed);
-
-        for stream in listener.incoming().flatten() {
-            let c = claude_svc.clone();
-            let g = gemini_svc.clone();
-            let a = agy_svc.clone();
-            thread::spawn(move || handle_client(stream, c, g, a));
+    if SERVER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(move || loop {
+        match TcpListener::bind(INGEST_ADDR) {
+            Ok(listener) => {
+                IS_LISTENING.store(true, Ordering::Relaxed);
+                diag_log::log(&format!("ingest server listening on {INGEST_ADDR}"));
+                let mut consecutive_errs: u32 = 0;
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            consecutive_errs = 0;
+                            let c = claude_svc.clone();
+                            let g = gemini_svc.clone();
+                            let a = agy_svc.clone();
+                            let cg = chatgpt_svc.clone();
+                            let n = notify_svc.clone();
+                            thread::spawn(move || handle_client(stream, c, g, a, cg, n));
+                        }
+                        Err(e) => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 10 {
+                                diag_log::log(&format!(
+                                    "ingest accept error ({e}), rebinding listener"
+                                ));
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+                IS_LISTENING.store(false, Ordering::Relaxed);
+            }
+            Err(e) => {
+                IS_LISTENING.store(false, Ordering::Relaxed);
+                diag_log::log(&format!("ingest bind failed ({e}), retrying in 3s"));
+            }
         }
+        thread::sleep(Duration::from_secs(3));
     });
 }
 
@@ -76,7 +117,11 @@ fn handle_client(
     claude_svc: UsageService,
     gemini_svc: GeminiService,
     agy_svc: AntigravityService,
+    chatgpt_svc: ChatGptService,
+    notify_svc: NotificationService,
 ) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -115,8 +160,33 @@ fn handle_client(
             &mut stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","app":"UsageFollow","version":"2.7.5-beta-1","extension_version":"2.7.5"}"#,
+            r#"{"status":"ok","app":"UsageFollow","version":"2.7.5-beta-3","extension_version":"2.7.7"}"#,
         );
+        return;
+    }
+
+    if method == "POST" && path == "/api/ack" {
+        let mut body_buf = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Incomplete body"}"#,
+            );
+            return;
+        }
+        let Ok(payload) = serde_json::from_slice::<AckPayload>(&body_buf) else {
+            write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Invalid JSON"}"#,
+            );
+            return;
+        };
+        notify_svc.acknowledge(&payload.quota_id, &payload.epoch, payload.threshold);
+        write_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
         return;
     }
 
@@ -174,6 +244,14 @@ fn handle_client(
                 payload.model.as_deref(),
                 payload.effort.as_deref(),
                 payload.scope.as_deref(),
+                payload.conversation_id.as_deref(),
+                payload.conversation_title.as_deref(),
+                payload.prompt_content.as_deref(),
+                payload.surface.as_deref(),
+            );
+        } else if provider.eq_ignore_ascii_case("ChatGPT") {
+            chatgpt_svc.ingest_web_prompt(
+                payload.model.as_deref(),
                 payload.conversation_id.as_deref(),
                 payload.conversation_title.as_deref(),
                 payload.prompt_content.as_deref(),

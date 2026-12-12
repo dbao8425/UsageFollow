@@ -596,8 +596,16 @@ impl UsageDatabase {
     }
 
     pub fn record_event(&self, ev: NewUsageEvent) -> bool {
+        self.record_event_inner(ev, false)
+    }
+
+    pub fn record_event_allow_zero(&self, ev: NewUsageEvent) -> bool {
+        self.record_event_inner(ev, true)
+    }
+
+    fn record_event_inner(&self, ev: NewUsageEvent, allow_zero_delta: bool) -> bool {
         let delta = round2(ev.new_percent - ev.old_percent);
-        if delta.abs() < 0.05 {
+        if !allow_zero_delta && delta.abs() < 0.05 {
             return false;
         }
         let now = Local::now();

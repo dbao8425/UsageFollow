@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,21 @@ const K_REFRESH: &str = "chatgpt:refresh";
 const K_EXPIRY: &str = "chatgpt:expiry";
 const K_ACCOUNT: &str = "chatgpt:account_id";
 const K_EMAIL: &str = "chatgpt:email";
+const IDLE_POLL_INTERVAL_SECS: u64 = 90;
+const PENDING_PROMPT_TTL: Duration = Duration::from_secs(2700);
+const BURST_OFFSETS_SECS: &[u64] = &[
+    6, 14, 28, 50, 90, 150, 240, 360, 480, 600, 900, 1200, 1800, 2400,
+];
+
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    at: Instant,
+    model: Option<String>,
+    conversation_id: Option<String>,
+    conversation_title: Option<String>,
+    prompt: Option<String>,
+    surface: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ChatGptWindow {
@@ -58,6 +74,9 @@ pub struct ChatGptService {
     last_window_percents: Arc<Mutex<HashMap<String, f64>>>,
     refresh_lock: Arc<Mutex<()>>,
     on_update: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    pending_prompts: Arc<Mutex<Vec<PendingPrompt>>>,
+    burst_generation: Arc<AtomicU64>,
+    last_poll_at: Arc<Mutex<Option<Instant>>>,
 }
 
 fn now_secs() -> u64 {
@@ -469,6 +488,140 @@ impl ChatGptService {
             last_window_percents: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Arc::new(Mutex::new(())),
             on_update: Arc::new(Mutex::new(None)),
+            pending_prompts: Arc::new(Mutex::new(Vec::new())),
+            burst_generation: Arc::new(AtomicU64::new(0)),
+            last_poll_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn ingest_web_prompt(
+        &self,
+        model: Option<&str>,
+        conversation_id: Option<&str>,
+        conversation_title: Option<&str>,
+        prompt_content: Option<&str>,
+        surface_in: Option<&str>,
+    ) {
+        let (signed_in, email, current_pct) = match self.state.lock() {
+            Ok(st) => (
+                st.signed_in,
+                st.email.clone(),
+                st.windows.first().map(|w| w.used_percent).unwrap_or(0.0),
+            ),
+            Err(_) => return,
+        };
+
+        let acct_id = format!(
+            "chatgpt:{}",
+            email.as_deref().unwrap_or("default").to_ascii_lowercase()
+        );
+        let acct_label = email.unwrap_or_else(|| "ChatGPT".to_string());
+        let model_clean = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ChatGPT")
+            .to_string();
+        let surf_clean = surface_in
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Web (ChatGPT)")
+            .to_string();
+
+        if let Ok(db) = self.db.lock() {
+            let _ = db.record_event_allow_zero(NewUsageEvent {
+                provider: "ChatGPT".to_string(),
+                account_id: acct_id,
+                account_label: acct_label,
+                model: model_clean.clone(),
+                effort: "Standard".to_string(),
+                scope: "Prompt".to_string(),
+                conversation_id: conversation_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                conversation_title: conversation_title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                prompt_content: prompt_content
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                surface: surf_clean.clone(),
+                old_percent: current_pct,
+                new_percent: current_pct,
+                resets_at: None,
+            });
+        }
+
+        if let Ok(mut q) = self.pending_prompts.lock() {
+            let now = Instant::now();
+            q.retain(|p| now.duration_since(p.at) <= PENDING_PROMPT_TTL);
+            q.push(PendingPrompt {
+                at: now,
+                model: Some(model_clean),
+                conversation_id: conversation_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                conversation_title: conversation_title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                prompt: prompt_content
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                surface: Some(surf_clean),
+            });
+            if q.len() > 10 {
+                let excess = q.len() - 10;
+                q.drain(0..excess);
+            }
+        }
+
+        if !signed_in {
+            return;
+        }
+
+        let gen = self.burst_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let svc = self.clone();
+        thread::spawn(move || {
+            let mut prev_offset = 0u64;
+            for &offset in BURST_OFFSETS_SECS {
+                let wait = offset.saturating_sub(prev_offset);
+                prev_offset = offset;
+                if wait > 0 {
+                    thread::sleep(Duration::from_secs(wait));
+                }
+                if svc.burst_generation.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                let has_pending = svc
+                    .pending_prompts
+                    .lock()
+                    .map(|q| !q.is_empty())
+                    .unwrap_or(false);
+                if !has_pending {
+                    return;
+                }
+                svc.refresh_blocking();
+            }
+        });
+    }
+
+    pub fn refresh_background_if_due(&self) {
+        let due = self
+            .last_poll_at
+            .lock()
+            .ok()
+            .map(|g| {
+                g.map(|t| t.elapsed() >= Duration::from_secs(IDLE_POLL_INTERVAL_SECS))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+        if due {
+            self.refresh_blocking();
         }
     }
 
@@ -537,6 +690,9 @@ impl ChatGptService {
             }
             return;
         }
+        if let Ok(mut lp) = self.last_poll_at.lock() {
+            *lp = Some(Instant::now());
+        }
         if let Ok(mut st) = self.state.lock() {
             st.loading = true;
         }
@@ -579,30 +735,87 @@ impl ChatGptService {
                     created_at: Local::now().to_rfc3339(),
                 });
 
+                let pending_bundle: Option<(
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )> = self.pending_prompts.lock().ok().and_then(|mut q| {
+                    let now = Instant::now();
+                    q.retain(|p| now.duration_since(p.at) <= PENDING_PROMPT_TTL);
+                    let last = q.last()?.clone();
+                    let texts: Vec<String> = q
+                        .iter()
+                        .rev()
+                        .filter_map(|p| p.prompt.clone())
+                        .take(3)
+                        .collect();
+                    let joined = if texts.is_empty() {
+                        None
+                    } else {
+                        let extra = if q.len() > texts.len() {
+                            format!(" (+{})", q.len() - texts.len())
+                        } else {
+                            String::new()
+                        };
+                        Some(format!("{}{extra}", texts.join(" ▸ ")))
+                    };
+                    Some((
+                        last.model,
+                        last.conversation_id,
+                        last.conversation_title,
+                        joined,
+                        last.surface,
+                    ))
+                });
+
+                let mut attached_pending = false;
                 if let Ok(mut prev_map) = self.last_window_percents.lock() {
-                    let surf = surface::detect_surface("ChatGPT");
+                    let surf = pending_bundle
+                        .as_ref()
+                        .and_then(|b| b.4.clone())
+                        .unwrap_or_else(|| surface::detect_surface("ChatGPT"));
                     for w in &windows {
                         if let Some(&prev) = prev_map.get(&w.label) {
                             if ((w.used_percent - prev) * 100.0).round().abs() >= 5.0 {
+                                let ev_model = pending_bundle
+                                    .as_ref()
+                                    .and_then(|b| b.0.clone())
+                                    .unwrap_or_else(|| model_name.clone());
                                 let _ = db.record_event(NewUsageEvent {
                                     provider: "ChatGPT".to_string(),
                                     account_id: acct_id.clone(),
                                     account_label: acct_label.clone(),
-                                    model: model_name.clone(),
+                                    model: ev_model,
                                     effort: "Standard".to_string(),
                                     scope: w.label.clone(),
-                                    conversation_id: None,
-                                    conversation_title: None,
-                                    prompt_content: None,
+                                    conversation_id: pending_bundle
+                                        .as_ref()
+                                        .and_then(|b| b.1.clone()),
+                                    conversation_title: pending_bundle
+                                        .as_ref()
+                                        .and_then(|b| b.2.clone()),
+                                    prompt_content: pending_bundle
+                                        .as_ref()
+                                        .and_then(|b| b.3.clone()),
                                     surface: surf.clone(),
                                     old_percent: prev,
                                     new_percent: w.used_percent,
                                     resets_at: (!w.reset_text.trim().is_empty())
                                         .then(|| w.reset_text.clone()),
                                 });
+                                if pending_bundle.is_some() {
+                                    attached_pending = true;
+                                }
                             }
                         }
                         prev_map.insert(w.label.clone(), w.used_percent);
+                    }
+                }
+                if attached_pending {
+                    if let Ok(mut q) = self.pending_prompts.lock() {
+                        q.clear();
                     }
                 }
             }

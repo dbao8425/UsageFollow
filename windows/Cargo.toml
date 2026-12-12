@@ -1,6 +1,6 @@
 [package]
 name = "usage_follow"
-version = "2.7.5-beta-1"
+version = "2.7.5-beta-3"
 edition = "2021"
 description = "Usage Follow v2.7 - Multi-Account AI Usage Monitor (Claude, Antigravity, Gemini, ChatGPT) with Cross-Device Sync & Auto-Update"
 
@@ -21,6 +21,7 @@ flate2 = "1"
 glob = "0.3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_LibraryLoader",

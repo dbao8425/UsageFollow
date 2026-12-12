@@ -176,6 +176,11 @@ use crate::db::{AccountRecord, UsageDatabase, UsageEvent};
 use crate::desktop_import::import_session_key;
 use crate::gemini_service::{GeminiService, GeminiState};
 use crate::notify::NotificationService;
+use crate::overview_stats::{compute_overview_stats, OverviewStats};
+use crate::overview_ui::{
+    build_alert_banner, build_antigravity_card, build_chart_card, build_provider_grid,
+    build_recent_card, provider_logo_view, tab_item_button,
+};
 use crate::storage;
 use crate::sync_service::{RetentionPolicy, SyncService, SyncStateSnapshot};
 use crate::updater::{UpdateChannel, UpdaterService, UpdaterState, CURRENT_VERSION};
@@ -303,7 +308,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.5-beta-1 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.7.5-beta-3 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 
@@ -331,6 +336,12 @@ enum ActiveTab {
     ChatGpt,
     History,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverviewChartMode {
+    Bars,
+    Line,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,6 +388,7 @@ struct Snapshot {
     top_models_7d: Vec<(String, String, usize)>,
     surface_7d: Vec<(String, usize)>,
     history: Vec<UsageEvent>,
+    overview_stats: OverviewStats,
 }
 
 fn read_snapshot(
@@ -394,31 +406,44 @@ fn read_snapshot(
     let sync = services.sync.snapshot();
     let notifications_enabled = services.notify.is_enabled();
 
-    let (own_device_id, claude_turns_5h, claude_turns_7d, top_models_7d, surface_7d, history) =
-        match services.db.lock() {
-            Ok(d) => {
-                let own_id = d.get_device_id();
-                let dev_opt = match device_filter {
-                    DeviceFilter::AllDevices => None,
-                    DeviceFilter::ThisDevice => Some(own_id.as_str()),
-                };
-                let hist = d.query_events_filtered(
-                    history_filter.as_provider(),
-                    None,
-                    dev_opt,
-                    150,
-                );
-                (
-                    own_id,
-                    d.count_provider_events("Claude", 5),
-                    d.count_provider_events("Claude", 168),
-                    d.top_models_recent(168, 5),
-                    d.surface_breakdown_recent(168),
-                    hist,
-                )
-            }
-            Err(_) => (String::new(), 0, 0, Vec::new(), Vec::new(), Vec::new()),
-        };
+    let (
+        own_device_id,
+        claude_turns_5h,
+        claude_turns_7d,
+        top_models_7d,
+        surface_7d,
+        history,
+        overview_stats,
+    ) = match services.db.lock() {
+        Ok(d) => {
+            let own_id = d.get_device_id();
+            let dev_opt = match device_filter {
+                DeviceFilter::AllDevices => None,
+                DeviceFilter::ThisDevice => Some(own_id.as_str()),
+            };
+            let hist =
+                d.query_events_filtered(history_filter.as_provider(), None, dev_opt, 150);
+            let ov = compute_overview_stats(&d);
+            (
+                own_id,
+                d.count_provider_events("Claude", 5),
+                d.count_provider_events("Claude", 168),
+                d.top_models_recent(168, 5),
+                d.surface_breakdown_recent(168),
+                hist,
+                ov,
+            )
+        }
+        Err(_) => (
+            String::new(),
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            OverviewStats::default(),
+        ),
+    };
 
     Snapshot {
         claude_accounts,
@@ -436,6 +461,7 @@ fn read_snapshot(
         top_models_7d,
         surface_7d,
         history,
+        overview_stats,
     }
 }
 
@@ -443,6 +469,7 @@ fn read_snapshot(
 enum WinMsg {
     TabChanged(String),
     GoToHistory,
+    SetOverviewChartMode(OverviewChartMode),
     RefreshAll,
     PollTick,
     SnapshotTick,
@@ -521,6 +548,7 @@ enum WinMsg {
 struct MainWindow {
     services: SharedServices,
     tab: ActiveTab,
+    chart_mode: OverviewChartMode,
     theme: WindowTheme,
     snapshot: Snapshot,
 
@@ -705,6 +733,7 @@ impl Component for MainWindow {
         Self {
             services: input.services.clone(),
             tab: ActiveTab::Overview,
+            chart_mode: OverviewChartMode::Bars,
             theme: WindowTheme::System,
             snapshot,
             claude_label: String::new(),
@@ -789,6 +818,9 @@ impl Component for MainWindow {
             }
             WinMsg::GoToHistory => {
                 self.tab = ActiveTab::History;
+            }
+            WinMsg::SetOverviewChartMode(mode) => {
+                self.chart_mode = mode;
             }
             WinMsg::RefreshAll => {
                 self.trigger_refresh(context);
@@ -1421,31 +1453,56 @@ impl Component for MainWindow {
                 ))
                 .into()
         } else {
-            SelectorBar::new()
+            let _ = (&claude_tab_label, &agy_tab_label);
+            let t0 = Border::new().grid_column(0).content(tab_item_button(
+                SymbolIcon::new().symbol(Symbol::AllApps).into(),
+                "Tổng quan",
+                self.tab == ActiveTab::Overview,
+                context.message(WinMsg::TabChanged("Tổng quan".to_string())),
+            ));
+            let t1 = Border::new().grid_column(1).content(tab_item_button(
+                provider_logo_view("Claude", 16.0),
+                "Claude",
+                self.tab == ActiveTab::Claude,
+                context.message(WinMsg::TabChanged("Claude".to_string())),
+            ));
+            let t2 = Border::new().grid_column(2).content(tab_item_button(
+                provider_logo_view("Antigravity", 16.0),
+                "Antigravity",
+                self.tab == ActiveTab::Antigravity,
+                context.message(WinMsg::TabChanged("Antigravity".to_string())),
+            ));
+            let t3 = Border::new().grid_column(3).content(tab_item_button(
+                provider_logo_view("Gemini", 16.0),
+                "Gemini",
+                self.tab == ActiveTab::Gemini,
+                context.message(WinMsg::TabChanged("Gemini".to_string())),
+            ));
+            let t4 = Border::new().grid_column(4).content(tab_item_button(
+                provider_logo_view("ChatGPT", 16.0),
+                "ChatGPT",
+                self.tab == ActiveTab::ChatGpt,
+                context.message(WinMsg::TabChanged("ChatGPT".to_string())),
+            ));
+            let t5 = Border::new().grid_column(5).content(tab_item_button(
+                SymbolIcon::new().symbol(Symbol::Clock).into(),
+                "Lịch sử",
+                self.tab == ActiveTab::History,
+                context.message(WinMsg::TabChanged("Lịch sử".to_string())),
+            ));
+
+            Grid::new()
                 .grid_row(1)
-                .on_selected_text_changed(context.callback(|v: Option<Rc<str>>| {
-                    WinMsg::TabChanged(v.map(|s| s.to_string()).unwrap_or_default())
-                }))
-                .items((
-                    SelectorBarItem::new()
-                        .text("Tổng quan")
-                        .is_selected(self.tab == ActiveTab::Overview),
-                    SelectorBarItem::new()
-                        .text(&claude_tab_label)
-                        .is_selected(self.tab == ActiveTab::Claude),
-                    SelectorBarItem::new()
-                        .text(&agy_tab_label)
-                        .is_selected(self.tab == ActiveTab::Antigravity),
-                    SelectorBarItem::new()
-                        .text("Gemini")
-                        .is_selected(self.tab == ActiveTab::Gemini),
-                    SelectorBarItem::new()
-                        .text("ChatGPT")
-                        .is_selected(self.tab == ActiveTab::ChatGpt),
-                    SelectorBarItem::new()
-                        .text("Lịch sử")
-                        .is_selected(self.tab == ActiveTab::History),
-                ))
+                .columns([
+                    GridLength::STAR,
+                    GridLength::STAR,
+                    GridLength::STAR,
+                    GridLength::STAR,
+                    GridLength::STAR,
+                    GridLength::STAR,
+                ])
+                .column_spacing(2.0)
+                .children((t0, t1, t2, t3, t4, t5))
                 .into()
         };
 
@@ -1573,467 +1630,40 @@ impl Component for MainWindow {
 impl MainWindow {
     fn build_overview_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
-
-        // Compute summary KPIs across all 3 AIs
-        let enabled_claude: Vec<&ClaudeAccountState> = self
-            .snapshot
-            .claude_accounts
-            .iter()
-            .filter(|a| a.enabled)
-            .collect();
-        let claude_5h = enabled_claude
-            .iter()
-            .filter_map(|a| a.usage.as_ref()?.five_hour.as_ref())
-            .map(|l| (l.percent(), l.reset_text()))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        let claude_7d = enabled_claude
-            .iter()
-            .filter_map(|a| a.usage.as_ref()?.seven_day.as_ref())
-            .map(|l| (l.percent(), l.reset_text()))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-
         let agy_opt = self.snapshot.agy.as_ref();
-        let agy_connected = agy_opt.is_some_and(|a| a.connected);
-        let agy_5h_turns = agy_opt.map(|a| a.turn_count_5h).unwrap_or(0);
-        let agy_7d_turns = agy_opt.map(|a| a.turn_count_7d).unwrap_or(0);
-        let agy_max_model = agy_opt.and_then(|a| {
-            a.models
-                .iter()
-                .max_by(|x, y| x.used_percent.total_cmp(&y.used_percent))
-                .cloned()
-        });
 
-        let enabled_gemini: Vec<&crate::gemini_service::GeminiAccountState> = self
-            .snapshot
-            .gemini
-            .accounts
-            .iter()
-            .filter(|a| a.enabled)
-            .collect();
-        let gem_5h_turns: usize = self
-            .snapshot
-            .gemini
-            .accounts
-            .iter()
-            .map(|a| a.prompt_count_5h)
-            .sum();
-        let gem_7d_turns: usize = self
-            .snapshot
-            .gemini
-            .accounts
-            .iter()
-            .map(|a| a.prompt_count_7d)
-            .sum();
-        let gem_5h_pct = enabled_gemini
-            .iter()
-            .filter_map(|a| a.five_hour_percent.map(|p| (p, a.five_hour_reset_text.clone())))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        let gem_7d_pct = enabled_gemini
-            .iter()
-            .filter_map(|a| a.seven_day_percent.map(|p| (p, a.seven_day_reset_text.clone())))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        let ext_on = crate::ingest_server::is_listening();
+        if let Some(banner) = build_alert_banner(
+            &self.snapshot.claude_accounts,
+            agy_opt,
+            &self.snapshot.gemini,
+            &self.snapshot.chatgpt,
+        ) {
+            out.push(banner);
+        }
 
-        // 1. 3-column KPI Tile Row
-        let claude_kpi_big = claude_5h
-            .as_ref()
-            .map(|(p, _)| format!("{p:.2}%"))
-            .unwrap_or_else(|| format!("{} lượt", self.snapshot.claude_turns_5h));
-        let claude_kpi_sub1 = claude_7d
-            .as_ref()
-            .map(|(p, _)| format!("Tuần: {p:.2}%"))
-            .unwrap_or_else(|| format!("7 ngày: {} lượt", self.snapshot.claude_turns_7d));
-        let claude_kpi_sub2 = if self.busy_claude {
-            "Đang tải...".to_string()
-        } else {
-            format!("{} tài khoản", self.snapshot.claude_accounts.len())
-        };
+        out.push(build_antigravity_card(agy_opt));
 
-        let agy_kpi_big = agy_max_model
-            .as_ref()
-            .map(|m| format!("{:.2}%", m.used_percent))
-            .unwrap_or_else(|| format!("{agy_5h_turns} lượt (5h)"));
-        let agy_kpi_sub1 = format!("7 ngày: {agy_7d_turns} lượt");
-        let agy_kpi_sub2 = if self.busy_agy {
-            "Đang dò...".to_string()
-        } else if agy_connected {
-            agy_opt
-                .and_then(|a| a.connection_mode.as_deref())
-                .unwrap_or("Đã kết nối")
-                .to_string()
-        } else {
-            "Ngoại tuyến".to_string()
-        };
-
-        let gem_kpi_big = gem_5h_pct
-            .as_ref()
-            .map(|(p, _)| format!("{p:.2}%"))
-            .unwrap_or_else(|| format!("{gem_5h_turns} lượt (5h)"));
-        let gem_kpi_sub1 = match &gem_7d_pct {
-            Some((p, _)) => format!("7d: {p:.2}% · {gem_7d_turns} lượt"),
-            None => format!("7 ngày: {gem_7d_turns} lượt"),
-        };
-        let gem_kpi_sub2 = if ext_on {
-            "Extension ON".to_string()
-        } else {
-            "Extension OFF".to_string()
-        };
-
-        let kpi_row = Grid::new()
-            .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
-            .column_spacing(8.0)
-            .children((
-                kpi_tile(
-                    "CLAUDE",
-                    Color::rgb(217, 119, 87),
-                    &claude_kpi_big,
-                    &claude_kpi_sub1,
-                    &claude_kpi_sub2,
-                )
-                .grid_column(0),
-                kpi_tile(
-                    "ANTIGRAVITY",
-                    Color::rgb(59, 130, 246),
-                    &agy_kpi_big,
-                    &agy_kpi_sub1,
-                    &agy_kpi_sub2,
-                )
-                .grid_column(1),
-                kpi_tile(
-                    "GEMINI",
-                    Color::rgb(16, 185, 129),
-                    &gem_kpi_big,
-                    &gem_kpi_sub1,
-                    &gem_kpi_sub2,
-                )
-                .grid_column(2),
-            ));
-        out.push(kpi_row.into());
-
-        // 2. Unified "Phiên 5 giờ & 7 ngày" Card comparing all 3 AIs
-        let mut unified_items: Vec<View> = Vec::new();
-        unified_items.push(section_header(
-            "PHIÊN 5 GIỜ & 7 NGÀY (TẤT CẢ AI)",
-            Color::rgb(59, 130, 246),
-            "Độ chính xác 0.00%",
+        out.push(build_provider_grid(
+            &self.snapshot.claude_accounts,
+            &self.snapshot.chatgpt,
+            &self.snapshot.gemini,
+            &self.snapshot.overview_stats,
         ));
 
-        // Claude in unified card
-        if let Some((p5, r5)) = &claude_5h {
-            let sub_r5 = if r5.is_empty() {
-                format!("5h: {} lượt", self.snapshot.claude_turns_5h)
-            } else {
-                format!("{r5} · {} lượt", self.snapshot.claude_turns_5h)
-            };
-            unified_items.push(metric_row("Claude · Phiên 5 giờ", *p5, &sub_r5));
-        }
-        if let Some((p7, r7)) = &claude_7d {
-            let sub_r7 = if r7.is_empty() {
-                format!("7 ngày: {} lượt", self.snapshot.claude_turns_7d)
-            } else {
-                format!("{r7} · {} lượt", self.snapshot.claude_turns_7d)
-            };
-            unified_items.push(metric_row("Claude · Hàng tuần (7 ngày)", *p7, &sub_r7));
-        }
-        if self.snapshot.claude_code.has_logs {
-            let cc = &self.snapshot.claude_code;
-            unified_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        TextBlock::new()
-                            .text("Claude Code · Log cục bộ (máy này)")
-                            .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "5h: {} ({} lượt) · 7d: {}",
-                                format_tokens(cc.window_5h.total_tokens()),
-                                cc.window_5h.turns,
-                                format_tokens(cc.window_7d.total_tokens()),
-                            ))
-                            .font_size(11.5)
-                            .foreground(Color::rgb(217, 119, 87)),
-                    ))
-                    .into(),
-            );
-        }
-        if self.snapshot.claude_accounts.is_empty() && !self.snapshot.claude_code.has_logs {
-            unified_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                    .column_spacing(6.0)
-                    .children((
-                        TextBlock::new()
-                            .text("Claude: chưa kết nối")
-                            .font_size(12.0)
-                            .foreground(Color::rgb(130, 135, 145))
-                            .vertical_alignment(VerticalAlignment::Center),
-                        Button::new()
-                            .grid_column(1)
-                            .content("Claude Desktop")
-                            .on_click(context.message(WinMsg::ImportClaudeDesktop)),
-                        Button::new()
-                            .grid_column(2)
-                            .content("Trình duyệt")
-                            .on_click(context.message(WinMsg::ImportClaudeBrowser)),
-                    ))
-                    .into(),
-            );
-        }
-
-        // Antigravity in unified card
-        let agy_groups = agy_opt.map(|a| a.quota_groups.as_slice()).unwrap_or(&[]);
-        let mut agy_5h_win: Option<&crate::antigravity_service::AgyQuotaWindow> = None;
-        let mut agy_wk_win: Option<&crate::antigravity_service::AgyQuotaWindow> = None;
-        for g in agy_groups {
-            for w in &g.windows {
-                if w.label.starts_with("5h") {
-                    if agy_5h_win.map_or(true, |cur| w.used_percent > cur.used_percent) {
-                        agy_5h_win = Some(w);
-                    }
-                } else if w.label.starts_with("Weekly") {
-                    if agy_wk_win.map_or(true, |cur| w.used_percent > cur.used_percent) {
-                        agy_wk_win = Some(w);
-                    }
-                }
-            }
-        }
-        if agy_5h_win.is_some() || agy_wk_win.is_some() {
-            if let Some(w5) = agy_5h_win {
-                let reset = if w5.reset_text.is_empty() {
-                    format!("5h: {agy_5h_turns} lượt")
-                } else {
-                    format!("{} · {agy_5h_turns} lượt", w5.reset_text)
-                };
-                unified_items.push(metric_row("Antigravity · Phiên 5 giờ", w5.used_percent, &reset));
-            }
-            if let Some(ww) = agy_wk_win {
-                let reset = if ww.reset_text.is_empty() {
-                    format!("7d: {agy_7d_turns} lượt")
-                } else {
-                    format!("{} · {agy_7d_turns} lượt", ww.reset_text)
-                };
-                unified_items.push(metric_row("Antigravity · Hàng tuần (7d)", ww.used_percent, &reset));
-            }
-        } else if let Some(m) = &agy_max_model {
-            let label = if m.effort.is_empty() {
-                format!("Antigravity · {}", m.label)
-            } else {
-                format!("Antigravity · {} ({})", m.label, m.effort)
-            };
-            let reset = if m.reset_text.is_empty() {
-                format!("5h: {agy_5h_turns} lượt · 7d: {agy_7d_turns} lượt")
-            } else {
-                format!("{} · 5h: {agy_5h_turns} / 7d: {agy_7d_turns} lượt", m.reset_text)
-            };
-            unified_items.push(metric_row(&label, m.used_percent, &reset));
-        } else {
-            unified_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        TextBlock::new()
-                            .text("Antigravity · Phiên 5h / 7 ngày")
-                            .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "5h: {agy_5h_turns} lượt · 7 ngày: {agy_7d_turns} lượt"
-                            ))
-                            .font_size(11.5)
-                            .foreground(Color::rgb(130, 135, 145)),
-                    ))
-                    .into(),
-            );
-        }
-
-        if let Some(plan) = agy_opt.and_then(|a| a.plan.as_ref()) {
-            if let (Some(avail), Some(monthly)) = (plan.available_credits, plan.monthly_credits) {
-                if monthly > 0 {
-                    let used = (monthly - avail).max(0) as f64;
-                    let pct = (used / monthly as f64) * 100.0;
-                    unified_items.push(metric_row(
-                        &format!("Antigravity · Prompt Credits ({avail}/{monthly})"),
-                        pct,
-                        "Chu kỳ tháng",
-                    ));
-                }
-            }
-        }
-
-        // Gemini in unified card (separate quota pool)
-        if let Some((p5, r5)) = &gem_5h_pct {
-            let sub = if r5.is_empty() {
-                format!("5h: {gem_5h_turns} prompt")
-            } else {
-                format!("{r5} · {gem_5h_turns} prompt")
-            };
-            unified_items.push(metric_row("Gemini · Phiên 5 giờ (Google One)", *p5, &sub));
-        }
-        if let Some((p7, r7)) = &gem_7d_pct {
-            let sub = if r7.is_empty() {
-                format!("7 ngày: {gem_7d_turns} prompt")
-            } else {
-                format!("{r7} · {gem_7d_turns} prompt")
-            };
-            unified_items.push(metric_row("Gemini · Hàng tuần 7 ngày (Google One)", *p7, &sub));
-        }
-        if gem_5h_pct.is_none() && gem_7d_pct.is_none() {
-            unified_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        TextBlock::new()
-                            .text("Gemini · Quota Pool riêng (5h / 7 ngày)")
-                            .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "5h: {gem_5h_turns} prompt · 7 ngày: {gem_7d_turns} prompt"
-                            ))
-                            .font_size(11.5)
-                            .foreground(Color::rgb(130, 135, 145)),
-                    ))
-                    .into(),
-            );
-        }
-
-        // ChatGPT in unified card (supports 5h, Weekly, 30d / Nd windows)
-        if self.snapshot.chatgpt.signed_in {
-            for w in &self.snapshot.chatgpt.windows {
-                unified_items.push(metric_row(
-                    &format!("ChatGPT · {}", w.label),
-                    w.used_percent,
-                    &w.reset_text,
-                ));
-            }
-        }
-
-        for w in &self.snapshot.chatgpt.windows {
-            unified_items.push(metric_row(
-                &format!("ChatGPT · {}", w.label),
-                w.used_percent,
-                &w.reset_text,
-            ));
-        }
-
-        out.push(card_border(StackPanel::new().spacing(8.0).children(unified_items)));
-
-        // 3. SQLite 7-Day Analytics Card (top_models_recent + surface_breakdown_recent)
-        let mut analytics_items: Vec<View> = Vec::new();
-        analytics_items.push(section_header(
-            "PHÂN TÍCH SQLITE (7 NGÀY QUA)",
-            Color::rgb(16, 185, 129),
-            "Top Models & Surface",
+        out.push(build_chart_card(
+            &self.snapshot.overview_stats,
+            self.chart_mode == OverviewChartMode::Line,
+            context.message(WinMsg::SetOverviewChartMode(OverviewChartMode::Bars)),
+            context.message(WinMsg::SetOverviewChartMode(OverviewChartMode::Line)),
         ));
 
-        if self.snapshot.top_models_7d.is_empty() && self.snapshot.surface_7d.is_empty() {
-            analytics_items.push(
-                TextBlock::new()
-                    .text("Chưa có dữ liệu thống kê 7 ngày trong SQLite.")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .into(),
-            );
-        } else {
-            if !self.snapshot.top_models_7d.is_empty() {
-                analytics_items.push(
-                    TextBlock::new()
-                        .text("Top Models (7 ngày):")
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-                for (prov, model, count) in &self.snapshot.top_models_7d {
-                    analytics_items.push(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .children((
-                                TextBlock::new()
-                                    .text(&format!("[{prov}] {model}"))
-                                    .font_size(12.0),
-                                TextBlock::new()
-                                    .grid_column(1)
-                                    .text(&format!("{count} lượt"))
-                                    .font_size(11.5)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .foreground(provider_color(prov)),
-                            ))
-                            .into(),
-                    );
-                }
-            }
-
-            if !self.snapshot.surface_7d.is_empty() {
-                analytics_items.push(
-                    TextBlock::new()
-                        .text("Phân bố Surface (Desktop App / Web / IDE):")
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-                for (surf, count) in &self.snapshot.surface_7d {
-                    analytics_items.push(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .children((
-                                TextBlock::new().text(surf).font_size(12.0),
-                                TextBlock::new()
-                                    .grid_column(1)
-                                    .text(&format!("{count} lượt"))
-                                    .font_size(11.5)
-                                    .foreground(Color::rgb(130, 135, 145)),
-                            ))
-                            .into(),
-                    );
-                }
-            }
-        }
-        out.push(card_border(StackPanel::new().spacing(6.0).children(analytics_items)));
-
-        // 4. Recent Activity (top 5 compact rows) + quick button to History tab
-        let mut hist_items: Vec<View> = Vec::new();
-        hist_items.push(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    TextBlock::new()
-                        .text("HOẠT ĐỘNG GẦN ĐÂY")
-                        .font_size(12.0)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .vertical_alignment(VerticalAlignment::Center),
-                    Button::new()
-                        .grid_column(1)
-                        .content("Xem tất cả lịch sử →")
-                        .on_click(context.message(WinMsg::GoToHistory)),
-                ))
-                .into(),
-        );
-        if self.snapshot.history.is_empty() {
-            hist_items.push(
-                TextBlock::new()
-                    .text("Chưa có biến động tiêu thụ (tự kiểm tra mỗi 60s).")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .into(),
-            );
-        } else {
-            for ev in self.snapshot.history.iter().take(5) {
-                hist_items.push(compact_event_row(ev));
-            }
-        }
-        out.push(card_border(StackPanel::new().spacing(6.0).children(hist_items)));
+        out.push(build_recent_card(
+            &self.snapshot.overview_stats,
+            context.message(WinMsg::GoToHistory),
+        ));
 
         out
     }
-
     fn build_claude_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
 
@@ -3743,10 +3373,22 @@ fn metric_row(title: &str, used_percent: f64, reset_text: &str) -> View {
 }
 
 fn compact_event_row(ev: &UsageEvent) -> View {
-    let delta_col = if ev.delta_percent > 0.0 {
-        Color::rgb(220, 38, 38)
+    let is_prompt = ev.scope == "Prompt";
+    let (delta_text, delta_col) = if is_prompt {
+        (
+            format!("Prompt · hạn mức {:.2}%", ev.new_percent),
+            Color::rgb(59, 130, 246),
+        )
+    } else if ev.delta_percent > 0.0 {
+        (
+            format!("{:+.2}% → {:.2}%", ev.delta_percent, ev.new_percent),
+            Color::rgb(220, 38, 38),
+        )
     } else {
-        Color::rgb(22, 163, 74)
+        (
+            format!("{:+.2}% → {:.2}%", ev.delta_percent, ev.new_percent),
+            Color::rgb(22, 163, 74),
+        )
     };
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
@@ -3758,7 +3400,7 @@ fn compact_event_row(ev: &UsageEvent) -> View {
                 .font_weight(FontWeight::SEMI_BOLD),
             TextBlock::new()
                 .grid_column(1)
-                .text(&format!("{:+.2}% → {:.2}%", ev.delta_percent, ev.new_percent))
+                .text(&delta_text)
                 .font_size(11.5)
                 .font_weight(FontWeight::SEMI_BOLD)
                 .foreground(delta_col),
@@ -3772,10 +3414,28 @@ fn compact_event_row(ev: &UsageEvent) -> View {
 }
 
 fn event_card(ev: &UsageEvent, own_device_id: &str) -> View {
-    let delta_col = if ev.delta_percent > 0.0 {
-        Color::rgb(220, 38, 38)
+    let is_prompt = ev.scope == "Prompt";
+    let (delta_text, delta_col) = if is_prompt {
+        (
+            format!("Prompt · hạn mức {:.2}%", ev.new_percent),
+            Color::rgb(59, 130, 246),
+        )
+    } else if ev.delta_percent > 0.0 {
+        (
+            format!(
+                "{:+.2}% → {:.2}% (còn {:.2}%)",
+                ev.delta_percent, ev.new_percent, ev.remaining_percent
+            ),
+            Color::rgb(220, 38, 38),
+        )
     } else {
-        Color::rgb(22, 163, 74)
+        (
+            format!(
+                "{:+.2}% → {:.2}% (còn {:.2}%)",
+                ev.delta_percent, ev.new_percent, ev.remaining_percent
+            ),
+            Color::rgb(22, 163, 74),
+        )
     };
 
     let mut items: Vec<View> = Vec::new();
@@ -3838,10 +3498,7 @@ fn event_card(ev: &UsageEvent, own_device_id: &str) -> View {
                     .text_wrapping(TextWrapping::Wrap),
                 TextBlock::new()
                     .grid_column(1)
-                    .text(&format!(
-                        "{:+.2}% → {:.2}% (còn {:.2}%)",
-                        ev.delta_percent, ev.new_percent, ev.remaining_percent
-                    ))
+                    .text(&delta_text)
                     .font_size(11.5)
                     .font_weight(FontWeight::BOLD)
                     .foreground(delta_col),
