@@ -4,6 +4,19 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.5] - 2026-12-12 (Stable)
+
+Phiên bản ổn định đồng bộ toàn bộ tính năng cho **macOS**, **Windows**, và **Companion Browser Extension v2.7.5**.
+
+### Highlights
+- **Trang Tổng quan thiết kế lại (macOS & Windows)**: banner cảnh báo hạn mức `≥ 80%`, thẻ **Antigravity tách 2 nhóm model** (Claude/GPT và Gemini), thẻ Claude/ChatGPT/Gemini có logo + thông tin tài khoản + vòng % 5h + thanh Tuần, biểu đồ 7 ngày chuyển đổi giữa **Lượt/ngày (cột chồng)** và **Mức dùng % (đường)**, mục "Gần đây", và thanh tab có logo từng công cụ.
+- **Thông báo hạn mức v2 (macOS & Windows)**: chống spam bằng chu kỳ **epoch** (không phụ thuộc chuỗi đếm ngược), thang **80% → 90% → 95% → 100%** (mốc 100 = hết hạn mức chu kỳ), mỗi quota một thông báo (mức cao hơn thay thế mức thấp), nút **"Tôi đã biết"** tạm ngưng tới ngưỡng cao hơn.
+- **ChatGPT Web gần real-time (macOS, Windows & Extension v2.7.5)**: bắt prompt trực tiếp trên `chatgpt.com`, ghi ngay lịch sử scope `Prompt`, poll chùm `6s–40 phút` (hỗ trợ Deep Research) và ghép tối đa 3 prompt vào dòng tăng % đầu tiên; poll nền 90s.
+- **Extension đồng bộ Gemini không mở tab**: dùng iframe ẩn / offscreen document, tự đồng bộ khi máy thức dậy (`chrome.idle`).
+- **Độ bền khi ngủ máy / hibernate**: log vòng đời (`~/Library/Logs/UsageFollow.log` trên macOS, `%LOCALAPPDATA%\UsageFollow\UsageFollow.log` trên Windows), vòng `accept` tự phục hồi, tự làm mới provider khi máy thức dậy (`willSleep`/`didWake` trên macOS, `WM_POWERBROADCAST` trên Windows).
+
+---
+
 ## [2.7.5-beta-3] - 2026-12-12
 
 ### Fixed

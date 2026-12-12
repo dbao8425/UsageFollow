@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds UsageFollow.app v2.7.5-beta-3 (menu bar only, no Dock icon).
+# Builds UsageFollow.app v2.7.5 (menu bar only, no Dock icon).
 set -e
 cd "$(dirname "$0")"
 swift build -c release
@@ -17,8 +17,8 @@ cat > $APP/Contents/Info.plist <<PL
 <key>CFBundleExecutable</key><string>UsageFollow</string>
 <key>CFBundleIdentifier</key><string>com.local.UsageFollow</string>
 <key>CFBundleName</key><string>Usage Follow</string>
-<key>CFBundleShortVersionString</key><string>2.7.5-beta-3</string>
-<key>CFBundleVersion</key><string>2.7.5-beta-3</string>
+<key>CFBundleShortVersionString</key><string>2.7.5</string>
+<key>CFBundleVersion</key><string>2.7.5</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSUIElement</key><true/>

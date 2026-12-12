@@ -1,4 +1,4 @@
-//! Native Windows Toast Notifications v2 for Usage Follow v2.7.5-beta-3.
+//! Native Windows Toast Notifications v2 for Usage Follow v2.7.5.
 //!
 //! - Ladder thresholds: 80% → 90% → 95% → 100% (exhausted), plus Reset detection.
 //! - Uses persisted per-quota epoch (`notif_epoch:<quotaId>`) instead of volatile countdown
