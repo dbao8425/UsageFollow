@@ -4,6 +4,24 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.5-beta-3] - 2026-12-12
+
+### Fixed
+- **Thông báo hạn mức bị spam**: khoá chống trùng dùng cả chuỗi đếm ngược reset ("còn 3 giờ 12 phút") nên mỗi lần poll bị coi là một chu kỳ mới. Nay chu kỳ chỉ đổi khi mức dùng thật sự reset (tụt mạnh); thông báo được lưu qua lần khởi động lại.
+- **Đăng nhập Claude bằng Google trong cửa sổ nhúng (macOS)**: trước đây bấm "Continue with Google" báo "Popup was blocked" vì `WKWebView` không xử lý `window.open`. Nay cửa sổ nhúng cho phép popup (cửa sổ con dùng chung kho cookie tạm và tự đóng khi đăng nhập xong). Google vẫn có thể từ chối đăng nhập trong khung nhúng — khi đó dùng "Nhập từ trình duyệt".
+- **Thang cảnh báo 80% → 90% → 95% → 100%** (trước: 80/95); chạm 100% báo "đã hết hạn mức chu kỳ" và chờ reset. Mỗi quota chỉ có một thông báo (identifier cố định): mức cao hơn thay thế mức thấp, không chồng nhau. App không tự xoá thông báo — chúng ở lại Trung tâm thông báo macOS cho tới khi người dùng xử lý.
+- **Nút "Tôi đã biết"** trên thông báo cảnh báo: bấm sẽ đóng thông báo và tạm ngưng cảnh báo quota đó cho tới khi chạm ngưỡng cao hơn (80→90, 90→95; sau 95 là im lặng tới khi reset). Lần chạy đầu của logic mới ghi nhận ngầm các mức hiện có, không bắn lại hàng loạt.
+
+### Changed
+- **Trang Tổng quan thiết kế lại (macOS)**: banner cảnh báo ưu tiên (quota ≥ 80%), thẻ **Antigravity tách hai nhóm model** (Claude/GPT và Gemini, mỗi nhóm có vòng % và thanh 5h/Tuần), thẻ Claude/ChatGPT/Gemini có logo, **thông tin tài khoản** (email · gói) và vòng % 5h + thanh Tuần; biểu đồ **cột (lượt/ngày)** và **đường (% quota theo thời gian)** bằng Swift Charts; mục "Gần đây". **Thanh tab có logo** từng công cụ.
+
+### Added
+- **ChatGPT Web prompt capture (extension 2.7.7)**: content script `content_chatgpt.js` cho `chatgpt.com` gửi prompt (tối đa 280 ký tự), tiêu đề/ID hội thoại và mô hình về app qua `127.0.0.1:47821` (không gửi đi nơi nào khác). Bộ chọn đã kiểm tra trên giao diện thật (ProseMirror `role=textbox`, nút gửi `type=submit`).
+- **ChatGPT gần real-time (macOS)**: khi nhận prompt từ extension, app poll `wham/usage` theo chùm (6, 14, 28, 50, 90 giây) thay vì chờ chu kỳ; mức tăng % đầu tiên được ghép với prompt trong lịch sử (cửa sổ ghép 45 phút, poll tới 40 phút — phù hợp Deep Research). Chu kỳ nền giảm từ 180 s xuống 90 s.
+- **Luôn ghi prompt + hội thoại**: mỗi prompt ChatGPT Web được ghi ngay vào lịch sử (scope `Prompt`, không phụ thuộc mức tăng %), kèm ID/tiêu đề hội thoại (tiêu đề tạm = đầu prompt nếu ChatGPT chưa đặt tên).
+
+---
+
 ## [2.7.5-beta-2] - 2026-12-11
 
 ### Fixed

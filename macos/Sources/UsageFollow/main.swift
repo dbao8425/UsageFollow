@@ -131,7 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             db: db,
             claudeService: claudeService,
             geminiService: geminiService,
-            agyService: agyService
+            agyService: agyService,
+            chatgptService: chatgptService
         )
         claudeService.start()
         agyService.start()

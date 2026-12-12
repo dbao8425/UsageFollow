@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Usage Follow Bridge (Gemini Web / Google One)",
-  "version": "2.7.6",
-  "version_name": "2.7.6-beta-2",
-  "description": "Tự động đồng bộ % sử dụng thực tế từ Gemini Web (gemini.google.com/usage) & Claude Web (claude.ai) về app Usage Follow.",
+  "version": "2.7.7",
+  "version_name": "2.7.7-beta-3",
+  "description": "Tự động đồng bộ % sử dụng thực tế từ Gemini Web (gemini.google.com/usage), Claude Web (claude.ai) và prompt ChatGPT Web (chatgpt.com) về app Usage Follow.",
   "permissions": [
     "storage",
     "alarms",
@@ -15,7 +15,9 @@
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://claude.ai/*",
-    "http://127.0.0.1:47821/*"
+    "http://127.0.0.1:47821/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -38,6 +40,16 @@
       ],
       "js": [
         "content_claude.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "content_chatgpt.js"
       ],
       "run_at": "document_idle"
     }

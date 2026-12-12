@@ -72,12 +72,86 @@ final class ChatGptService: ObservableObject {
         email = Keychain.get(Self.kEmail)
     }
 
+    /// Background poll when idle. Real-time updates come from prompt-triggered bursts (see `ingestWebPrompt`).
+    private static let idlePollInterval: TimeInterval = 90
+    /// Re-polls after a prompt, in seconds: the quota usually lands a few seconds after the answer finishes.
+    private static let burstOffsets: [TimeInterval] = [6, 14, 28, 50, 90, 150, 240, 360, 480, 600, 900, 1200, 1800, 2400]
+    private static let pendingPromptTTL: TimeInterval = 2700
+
+    private struct PendingPrompt {
+        let at: Date
+        let model: String?
+        let conversationId: String?
+        let conversationTitle: String?
+        let prompt: String?
+        let surface: String?
+    }
+    /// Recent browser prompts not yet matched to a usage change (newest last).
+    private var pendingPrompts: [PendingPrompt] = []
+    private var burstGeneration = 0
+
+    /// Called when the browser extension reports a prompt sent on chatgpt.com.
+    /// Remembers it, then polls usage in a short burst so the % change is seen within seconds
+    /// and the prompt can be attached to the resulting history event.
+    func ingestWebPrompt(
+        model: String?,
+        conversationId: String?,
+        conversationTitle: String?,
+        promptContent: String?,
+        surface: String?
+    ) {
+        DiagLog.log("chatgpt web prompt received (signedIn=\(signedIn)) conv=\(conversationId ?? "-")")
+        guard signedIn else { return }
+
+        // Always record the prompt + conversation immediately, independent of any quota change
+        // (e.g. Deep Research only consumes quota minutes later). Zero delta on purpose.
+        let acctId = "chatgpt:\(email?.lowercased() ?? "default")"
+        let acctLabel = email ?? "ChatGPT"
+        let currentPct = windows.first?.usedPercent ?? 0
+        _ = db.recordEvent(NewUsageEvent(
+            provider: "ChatGPT",
+            accountId: acctId,
+            accountLabel: acctLabel,
+            model: model ?? "ChatGPT",
+            effort: "Standard",
+            scope: "Prompt",
+            conversationId: conversationId,
+            conversationTitle: conversationTitle,
+            promptContent: promptContent,
+            surface: surface ?? "Web (ChatGPT)",
+            oldPercent: currentPct,
+            newPercent: currentPct,
+            resetsAt: nil
+        ), allowZeroDelta: true)
+
+        pendingPrompts.removeAll { Date().timeIntervalSince($0.at) > Self.pendingPromptTTL }
+        pendingPrompts.append(PendingPrompt(
+            at: Date(),
+            model: model,
+            conversationId: conversationId,
+            conversationTitle: conversationTitle,
+            prompt: promptContent,
+            surface: surface
+        ))
+        if pendingPrompts.count > 10 { pendingPrompts.removeFirst(pendingPrompts.count - 10) }
+        burstGeneration += 1
+        let gen = burstGeneration
+        for offset in Self.burstOffsets {
+            DispatchQueue.main.asyncAfter(deadline: .now() + offset) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.burstGeneration == gen, !self.pendingPrompts.isEmpty else { return }
+                    self.refresh()
+                }
+            }
+        }
+    }
+
     func start() {
         if signedIn {
             refresh()
         }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: Self.idlePollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 if self?.signedIn == true {
                     self?.refresh()
@@ -153,7 +227,19 @@ final class ChatGptService: ObservableObject {
                     ))
 
                     let modelName = plan.flatMap { $0.isEmpty ? nil : "ChatGPT (\($0.uppercased()))" } ?? "ChatGPT"
-                    let surface = SurfaceDetector.detectSurface(for: "ChatGPT")
+                    // Attach recent browser prompts (if any) to the first usage change they caused.
+                    self.pendingPrompts.removeAll { Date().timeIntervalSince($0.at) > Self.pendingPromptTTL }
+                    let pending: PendingPrompt? = {
+                        guard let last = self.pendingPrompts.last else { return nil }
+                        let texts = self.pendingPrompts.reversed().compactMap { $0.prompt }.prefix(3)
+                        let joined = texts.joined(separator: " ▸ ")
+                        let extra = self.pendingPrompts.count > texts.count ? " (+\(self.pendingPrompts.count - texts.count))" : ""
+                        return PendingPrompt(at: last.at, model: last.model, conversationId: last.conversationId,
+                                             conversationTitle: last.conversationTitle,
+                                             prompt: joined.isEmpty ? nil : joined + extra, surface: last.surface)
+                    }()
+                    let surface = pending?.surface ?? SurfaceDetector.detectSurface(for: "ChatGPT")
+                    var attachedPending = false
                     for w in wins {
                         if let prev = self.lastWindowPercents[w.label],
                            abs(round2(w.usedPercent - prev)) >= 0.05 {
@@ -161,20 +247,22 @@ final class ChatGptService: ObservableObject {
                                 provider: "ChatGPT",
                                 accountId: acctId,
                                 accountLabel: acctLabel,
-                                model: modelName,
+                                model: pending?.model ?? modelName,
                                 effort: "Standard",
                                 scope: w.label,
-                                conversationId: nil,
-                                conversationTitle: nil,
-                                promptContent: nil,
+                                conversationId: pending?.conversationId,
+                                conversationTitle: pending?.conversationTitle,
+                                promptContent: pending?.prompt,
                                 surface: surface,
                                 oldPercent: prev,
                                 newPercent: w.usedPercent,
                                 resetsAt: w.resetText.isEmpty ? nil : w.resetText
                             ))
+                            if pending != nil { attachedPending = true }
                         }
                         self.lastWindowPercents[w.label] = w.usedPercent
                     }
+                    if attachedPending { self.pendingPrompts.removeAll() }
 
                     self.plan = plan
                     self.windows = wins

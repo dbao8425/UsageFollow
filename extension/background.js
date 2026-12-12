@@ -780,6 +780,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "CHATGPT_PROMPT_EVENT") {
+    // Not a Gemini event: forward as-is, do not touch Gemini status/state.
+    enqueue(() => postIngest(msg.payload || {}, false))
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
   if (msg.type === "UF_CLAUDE_USAGE_SYNC") {
     enqueue(() => postIngest(msg.payload || {}, false))
       .then(sendResponse)

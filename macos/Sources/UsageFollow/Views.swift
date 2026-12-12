@@ -176,7 +176,7 @@ private struct ContentCardSurface: ViewModifier {
     }
 }
 
-private extension View {
+extension View {
     func nativeLiquidGlass(cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
         modifier(NativeLiquidGlassSurface(cornerRadius: cornerRadius, interactive: interactive))
     }
@@ -321,7 +321,11 @@ private struct UsageEventCard: View {
                     .lineLimit(1)
                 TagBadge(text: "Effort: \(event.effort)", tint: .purple)
                 Spacer()
-                if event.deltaPercent == 0 && event.newPercent == 0 {
+                if event.scope == "Prompt" && event.deltaPercent == 0 {
+                    Text("Prompt · hạn mức \(fmt2(event.newPercent))%")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else if event.deltaPercent == 0 && event.newPercent == 0 {
                     Text("Phiên thủ công")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -855,11 +859,19 @@ struct PopoverView: View {
                         selectedTab = tab
                     }
                 } label: {
-                    Text(tab.rawValue)
-                        .font(.caption2.weight(active ? .semibold : .medium))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 4) {
+                        if let kind = tab.kind {
+                            ProviderLogo(kind: kind, size: 13)
+                        } else if let sym = tab.symbolName {
+                            Image(systemName: sym).font(.system(size: 11, weight: .medium))
+                        }
+                        Text(tab.rawValue)
+                            .font(.caption2.weight(active ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(.plain)
                 .modifier(TabGlassSelectionModifier(active: active, id: "activeTab", namespace: glassNS))
@@ -898,259 +910,18 @@ struct PopoverView: View {
     // MARK: - v2.6.0 Dashboard Overview
 
     private var dashboardOverview: some View {
-        let enabledClaude = claudeService.accounts.filter(\.enabled)
-        let claude5h = enabledClaude.compactMap { $0.usage?.five_hour?.percent }.max()
-        let claude7d = enabledClaude.compactMap { $0.usage?.seven_day?.percent }.max()
-        let claude5hReset = enabledClaude.compactMap { $0.usage?.five_hour?.resetDate }.min()
-        let claude7dReset = enabledClaude.compactMap { $0.usage?.seven_day?.resetDate }.min()
-
-        let agyMax = agyService.connected ? agyService.maxUsedPercent : nil
-        let agyNearestReset = (agyService.models.compactMap(\.resetDate) + agyService.quotaGroups.flatMap(\.windows).compactMap(\.resetDate)).min()
-
-        let gemMax5h = geminiService.accounts.compactMap(\.fiveHourPercent).max()
-        let gemMax7d = geminiService.accounts.compactMap(\.sevenDayPercent).max()
-        let gemTotal5h = geminiService.accounts.reduce(0) { $0 + $1.promptCount5h }
-        let gemTotal7d = geminiService.accounts.reduce(0) { $0 + $1.promptCount7d }
-        let gem5hReset = geminiService.accounts.first(where: { !$0.fiveHourResetText.isEmpty })?.fiveHourResetText ?? ""
-        let gem7dReset = geminiService.accounts.first(where: { !$0.sevenDayResetText.isEmpty })?.sevenDayResetText ?? ""
-
-        let topModels = db.topModelsRecent(hours: 168, limit: 5)
-        let surfaceStats = db.surfaceBreakdownRecent(hours: 168)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            // 1. 2x2 KPI Tile Grid (4 AI Providers)
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                spacing: 8
-            ) {
-                KpiTileView(
-                    title: "CLAUDE",
-                    primaryText: claude5h.map { "\(fmt2($0))%" } ?? "--",
-                    primaryColor: claude5h.map(usageColor) ?? .secondary,
-                    subtitle: claude7d.map { "Tuần: \(fmt2($0))%" } ?? "Chưa kết nối",
-                    footer: "\(enabledClaude.count)/\(claudeService.accounts.count) tài khoản"
-                ) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selectedTab = .claude
-                    }
-                }
-
-                KpiTileView(
-                    title: "ANTIGRAVITY",
-                    primaryText: agyMax.map { "\(fmt2($0))%" } ?? "\(agyService.turnCount5h) lượt",
-                    primaryColor: agyMax.map(usageColor) ?? .primary,
-                    subtitle: "7 ngày: \(agyService.turnCount7d) lượt",
-                    footer: agyService.connectionMode ?? "Ngoại tuyến"
-                ) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selectedTab = .antigravity
-                    }
-                }
-
-                KpiTileView(
-                    title: "GEMINI",
-                    primaryText: gemMax5h.map { "\(fmt2($0))%" } ?? "\(gemTotal5h) lượt",
-                    primaryColor: gemMax5h.map(usageColor) ?? .primary,
-                    subtitle: gemMax7d.map { "Tuần: \(fmt2($0))%" } ?? "7 ngày: \(gemTotal7d) lượt",
-                    footer: ingestServer.isListening
-                        ? "\(geminiService.accounts.count) TK · Bridge :47821"
-                        : "\(geminiService.accounts.count) TK · Pool riêng"
-                ) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selectedTab = .gemini
-                    }
-                }
-
-                KpiTileView(
-                    title: "CHATGPT",
-                    primaryText: chatgptService.fiveHourWindow.map { "\(fmt2($0.usedPercent))%" }
-                        ?? chatgptService.maxUsedPercent.map { "\(fmt2($0))%" }
-                        ?? "--",
-                    primaryColor: (chatgptService.fiveHourWindow?.usedPercent ?? chatgptService.maxUsedPercent).map(usageColor) ?? .secondary,
-                    subtitle: chatgptService.longWindow.map {
-                        "\(chatgptService.longWindowShortTag == "1w" ? "Tuần" : chatgptService.longWindowShortTag): \(fmt2($0.usedPercent))%"
-                    } ?? (chatgptService.signedIn ? (chatgptService.windows.isEmpty ? "Đang tải..." : "5h limit") : "Chưa đăng nhập"),
-                    footer: chatgptService.email ?? chatgptService.plan ?? "OAuth Codex"
-                ) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selectedTab = .chatgpt
-                    }
+        OverviewView(
+            claudeService: claudeService,
+            agyService: agyService,
+            geminiService: geminiService,
+            chatgptService: chatgptService,
+            db: db,
+            onSelect: { tab in
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    selectedTab = tab
                 }
             }
-
-            // 2. Unified 5-Hour & 7-Day Comparison Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("PHIÊN 5 GIỜ & 7 NGÀY (4 AI)")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("2-decimal")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-
-                if let c5 = claude5h {
-                    MetricBarRow(title: "Claude · Phiên 5h", percent: c5, resetLabel: resetText(claude5hReset))
-                } else {
-                    Text("Claude · Phiên 5h: Chưa có dữ liệu")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                if let c7 = claude7d {
-                    MetricBarRow(title: "Claude · Hàng tuần (7d)", percent: c7, resetLabel: resetText(claude7dReset))
-                }
-
-                Divider().opacity(0.35)
-
-                let agy5hWin = agyService.quotaGroups.flatMap(\.windows)
-                    .filter { $0.label.hasPrefix("5h") }
-                    .max(by: { $0.usedPercent < $1.usedPercent })
-                let agyWkWin = agyService.quotaGroups.flatMap(\.windows)
-                    .filter { $0.label.hasPrefix("Weekly") }
-                    .max(by: { $0.usedPercent < $1.usedPercent })
-                if agy5hWin != nil || agyWkWin != nil {
-                    if let w5 = agy5hWin {
-                        let sub5 = [resetText(w5.resetDate), "\(agyService.turnCount5h) lượt (5h)"]
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " · ")
-                        MetricBarRow(
-                            title: "Antigravity · Phiên 5h",
-                            percent: w5.usedPercent,
-                            resetLabel: sub5,
-                            badge: agyService.connectionMode
-                        )
-                    }
-                    if let ww = agyWkWin {
-                        let subW = [resetText(ww.resetDate), "\(agyService.turnCount7d) lượt (7d)"]
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " · ")
-                        MetricBarRow(
-                            title: "Antigravity · Hàng tuần (7d)",
-                            percent: ww.usedPercent,
-                            resetLabel: subW
-                        )
-                    }
-                } else if let aMax = agyMax {
-                    let agySub = [resetText(agyNearestReset), "5h: \(agyService.turnCount5h) lượt · 7d: \(agyService.turnCount7d) lượt"]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " · ")
-                    MetricBarRow(
-                        title: "Antigravity · Đỉnh model",
-                        percent: aMax,
-                        resetLabel: agySub,
-                        badge: agyService.connectionMode
-                    )
-                } else {
-                    HStack {
-                        Text("Antigravity · Lượt 5h/7d")
-                            .font(.caption2.weight(.medium))
-                        Spacer()
-                        Text("\(agyService.turnCount5h) lượt (5h) · \(agyService.turnCount7d) lượt (7d)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Divider().opacity(0.35)
-
-                if let g5 = gemMax5h {
-                    let sub5 = [gem5hReset, "\(gemTotal5h) lượt (5h)"].filter { !$0.isEmpty }.joined(separator: " · ")
-                    MetricBarRow(title: "Gemini · Phiên 5h", percent: g5, resetLabel: sub5)
-                }
-                if let g7 = gemMax7d {
-                    let sub7 = [gem7dReset, "\(gemTotal7d) lượt (7d)"].filter { !$0.isEmpty }.joined(separator: " · ")
-                    MetricBarRow(title: "Gemini · Hàng tuần (7d)", percent: g7, resetLabel: sub7)
-                }
-                if gemMax5h == nil && gemMax7d == nil {
-                    HStack {
-                        Text("Gemini · Lượt 5h/7d")
-                            .font(.caption2.weight(.medium))
-                        Spacer()
-                        Text("\(gemTotal5h) lượt (5h) · \(gemTotal7d) lượt (7d)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Divider().opacity(0.35)
-
-                if !chatgptService.windows.isEmpty {
-                    ForEach(chatgptService.windows) { w in
-                        MetricBarRow(
-                            title: "ChatGPT · \(w.label)",
-                            percent: w.usedPercent,
-                            resetLabel: w.resetText,
-                            badge: chatgptService.plan
-                        )
-                    }
-                } else {
-                    HStack {
-                        Text("ChatGPT · Phiên 5h/7d")
-                            .font(.caption2.weight(.medium))
-                        Spacer()
-                        Text(chatgptService.signedIn ? "Đang đồng bộ..." : "Chưa đăng nhập")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(10)
-            .contentCard(cornerRadius: 14)
-
-            // 3. SQLite 7-Day Analytics Card
-            VStack(alignment: .leading, spacing: 8) {
-                Text("PHÂN TÍCH 7 NGÀY (SQLite)")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-
-                if topModels.isEmpty && surfaceStats.isEmpty {
-                    Text("Chưa có dữ liệu 7 ngày gần đây.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else {
-                    if !topModels.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Top Models")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            ForEach(Array(topModels.enumerated()), id: \.offset) { _, item in
-                                HStack(spacing: 6) {
-                                    TagBadge(text: item.0, tint: .accentColor)
-                                    Text(item.1)
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("\(item.2) lượt")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-
-                    if !surfaceStats.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Phân bổ bề mặt (Surface)")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(Array(surfaceStats.enumerated()), id: \.offset) { _, item in
-                                        TagBadge(text: "\(item.0): \(item.1)", tint: .blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(10)
-            .contentCard(cornerRadius: 14)
-
-            // 4. Recent Activity Snippet
-            recentHistorySnippet
-        }
+        )
     }
 
     // MARK: - Claude Section
