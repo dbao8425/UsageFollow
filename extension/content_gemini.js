@@ -230,40 +230,163 @@
   // =========================================================================
   // Prompt, Model & Effort Capture on gemini.google.com/app/*
   // =========================================================================
+  const MATERIAL_ICON_LIGATURE_RE =
+    /\b(?:keyboard_arrow_down|keyboard_arrow_up|arrow_drop_down|arrow_drop_up|expand_more|expand_less|unfold_more|chevron_right|chevron_left|check|auto_awesome|spark|sparkles)\b/gi;
+
+  function cleanDomLabel(el) {
+    if (!el) return "";
+    let raw = "";
+    try {
+      const clone = el.cloneNode(true);
+      const icons = clone.querySelectorAll(
+        'mat-icon, .material-icons, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, svg, [aria-hidden="true"]'
+      );
+      for (const icon of icons) icon.remove();
+      raw = clone.innerText || clone.textContent || "";
+    } catch (_) {
+      raw = el.innerText || el.textContent || "";
+    }
+    return raw
+      .normalize("NFC")
+      .replace(MATERIAL_ICON_LIGATURE_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function parseModelAndEffortText(rawText, activeTools = []) {
+    const text = (rawText || "")
+      .normalize("NFC")
+      .replace(MATERIAL_ICON_LIGATURE_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const toolsJoined = (activeTools || [])
+      .map((t) => String(t || "").normalize("NFC").replace(MATERIAL_ICON_LIGATURE_RE, " "))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text && !toolsJoined) {
+      return { model: "Gemini Web", effort: "Auto" };
+    }
+
+    const combined = `${text} ${toolsJoined}`.trim();
+    let effort = "Auto";
+
+    if (/deep\s*research|nghiên\s*cứu\s*sâu/i.test(combined)) {
+      effort = "Deep Research";
+    } else if (/(?:^|[\s(/-])(?:max|tối\s*đa)(?:$|[\s)/-])/i.test(combined)) {
+      effort = "Max";
+    } else if (/(?:^|[\s(/-])(?:high|cao)(?:$|[\s)/-])/i.test(combined)) {
+      effort = "High";
+    } else if (/(?:^|[\s(/-])(?:medium|med|trung\s*bình)(?:$|[\s)/-])/i.test(combined)) {
+      effort = "Medium";
+    } else if (/(?:^|[\s(/-])(?:low|thấp)(?:$|[\s)/-])/i.test(combined)) {
+      effort = "Low";
+    } else if (/thinking|tư\s*duy|suy\s*luận/i.test(combined)) {
+      effort = "Thinking";
+    } else if (/(?:^|[\s(/-])pro(?:$|[\s)/-])/i.test(combined)) {
+      effort = "Pro";
+    } else if (/(?:^|[\s(/-])(?:fast|flash|nhanh)(?:$|[\s)/-])/i.test(combined)) {
+      effort = "Fast";
+    }
+
+    if (!text) {
+      return { model: effort !== "Auto" ? `Gemini ${effort}` : "Gemini Web", effort };
+    }
+
+    // Strip trailing explicit effort tier from model display name (e.g. "Neon Cao" -> "Neon")
+    let baseModel = text
+      .replace(
+        /(?:\s*[-–(]\s*|\s+)(?:max|high|medium|med|low|tối\s*đa|cao|trung\s*bình|thấp)\s*\)?$/i,
+        ""
+      )
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!baseModel) {
+      baseModel = text;
+    }
+
+    // Normalize pure Vietnamese mode labels into clean English model labels
+    if (/^(?:tư\s*duy|suy\s*luận)$/i.test(baseModel)) {
+      return { model: "Gemini Thinking", effort: effort === "Auto" ? "Thinking" : effort };
+    }
+    if (/^nhanh$/i.test(baseModel)) {
+      return { model: "Gemini Fast", effort: effort === "Auto" ? "Fast" : effort };
+    }
+    if (/^nghiên\s*cứu\s*sâu$/i.test(baseModel)) {
+      return { model: "Gemini Deep Research", effort: "Deep Research" };
+    }
+
+    const model = /gemini/i.test(baseModel) ? baseModel : `Gemini ${baseModel}`;
+    if (effort === "Auto" && !/^gemini(?:\s+web)?$/i.test(model)) {
+      effort = "Low";
+    }
+    return { model, effort };
+  }
+
+  function extractActiveToolChips() {
+    const tools = [];
+    const chipSelectors = [
+      '.input-area-container [aria-pressed="true"]',
+      'mat-button-toggle[aria-pressed="true"]',
+      'mat-chip-option[aria-selected="true"]',
+      '.toolbox-drawer-item-button[aria-pressed="true"]',
+      '.toolbox-drawer-item-button.selected',
+      'button.tool-chip[aria-pressed="true"]',
+      'button[data-test-id*="tool" i][aria-pressed="true"]'
+    ];
+    for (const sel of chipSelectors) {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        const label =
+          cleanDomLabel(el) ||
+          (el.getAttribute("aria-label") || "")
+            .normalize("NFC")
+            .replace(MATERIAL_ICON_LIGATURE_RE, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (label) tools.push(label);
+      }
+    }
+    return tools;
+  }
+
   function extractModelAndEffort() {
     const selectors = [
       '[data-test-id="bard-mode-menu-button"]',
+      "bard-mode-switcher button",
+      "button.input-area-switch",
+      '[data-test-id="model-selector"]',
       'button[aria-label*="model" i]',
       'button[aria-label*="mô hình" i]',
+      'button[aria-label*="mode" i]',
+      'button[aria-label*="chế độ" i]',
       ".logo-pill-btn",
-      ".model-selector-button",
-      "bard-mode-switcher button"
+      ".model-selector-button"
     ];
     let rawText = "";
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (el && el.innerText && el.innerText.trim()) {
-        rawText = el.innerText.replace(/\s+/g, " ").trim();
+      if (!el) continue;
+      const txt = cleanDomLabel(el);
+      if (txt) {
+        rawText = txt;
+        break;
+      }
+      const aria = (el.getAttribute("aria-label") || "")
+        .normalize("NFC")
+        .replace(MATERIAL_ICON_LIGATURE_RE, " ")
+        .replace(/^(?:choose|select|switch|chọn|đổi)\s+(?:model|mode|mô\s*hình|chế\s*độ)\s*[:,-]?\s*/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (aria) {
+        rawText = aria;
         break;
       }
     }
 
-    if (!rawText) {
-      return { model: "Gemini Web", effort: "Auto" };
-    }
-
-    const lower = rawText.toLowerCase();
-    let effort = "Auto";
-    if (lower.includes("deep research")) effort = "Deep Research";
-    else if (lower.includes("thinking") || lower.includes("suy luận")) effort = "Thinking";
-    else if (lower.includes("pro")) effort = "Pro";
-    else if (lower.includes("flash") || lower.includes("fast") || lower.includes("nhanh")) effort = "Fast";
-
-    let model = rawText;
-    if (!lower.includes("gemini")) {
-      model = `Gemini (${rawText})`;
-    }
-    return { model, effort };
+    const activeTools = extractActiveToolChips();
+    return parseModelAndEffortText(rawText, activeTools);
   }
 
   function isJunkConversationTitle(title) {

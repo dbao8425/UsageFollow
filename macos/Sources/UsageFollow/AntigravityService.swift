@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SQLite3
 
 struct AntigravityModelQuota: Identifiable, Sendable {
     let id: String
@@ -175,10 +176,136 @@ final class AntigravityService: ObservableObject {
                 return s, cur_eff
 
             tpath = hook.get("transcript_path") or hook.get("transcriptPath")
+            if not (tpath and os.path.isfile(tpath)):
+                import glob, time
+                cands = sorted(
+                    glob.glob(os.path.expanduser("~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl")),
+                    key=os.path.getmtime,
+                    reverse=True
+                )[:15]
+                best_tpath = None
+                best_ur_ts = ""
+                now_ts = time.time()
+                for cand in cands:
+                    if now_ts - os.path.getmtime(cand) > 1800:
+                        continue
+                    try:
+                        with open(cand, "r", encoding="utf-8", errors="ignore") as cf:
+                            clines = cf.readlines()[-200:]
+                        cand_ur_ts = ""
+                        for cl in reversed(clines):
+                            if "<USER_REQUEST>" in cl:
+                                co = json.loads(cl)
+                                cc = co.get("content") or ""
+                                cm = re.search(r"<USER_REQUEST>\\s*(.*?)\\s*</USER_REQUEST>", cc, re.S)
+                                if cm and cm.group(1).strip():
+                                    cand_ur_ts = co.get("created_at") or ""
+                                    break
+                        if cand_ur_ts and cand_ur_ts > best_ur_ts:
+                            best_ur_ts = cand_ur_ts
+                            best_tpath = cand
+                    except Exception:
+                        continue
+                if best_tpath:
+                    tpath = best_tpath
+                    if not conv_id:
+                        parts = best_tpath.split("/brain/")
+                        if len(parts) > 1:
+                            conv_id = parts[1].split("/")[0]
+
+            def format_slug(slug, cur_eff):
+                if not slug or not isinstance(slug, str):
+                    return slug, cur_eff
+                s = slug.strip()
+                if "(" in s and ")" in s:
+                    return split_model_effort(s, cur_eff)
+                if "-" not in s:
+                    return s, cur_eff
+                parts = [p for p in s.split("-") if p]
+                eff_map = {"xhigh": "Extra High", "max": "Max", "high": "High", "medium": "Medium", "med": "Medium", "low": "Low", "minimal": "Minimal", "fast": "Fast"}
+                eff = cur_eff
+                if parts and parts[-1].lower() in eff_map:
+                    eff = eff or eff_map[parts[-1].lower()]
+                    parts = parts[:-1]
+                # Format claude-opus-5-5 -> Claude Opus 5.5, gemini-4-neon -> Gemini 4 Neon
+                out = []
+                i = 0
+                while i < len(parts):
+                    p = parts[i]
+                    if p.isdigit() and i + 1 < len(parts) and parts[i + 1].isdigit():
+                        out.append(f"{p}.{parts[i + 1]}")
+                        i += 2
+                    else:
+                        out.append(p.capitalize())
+                        i += 1
+                return " ".join(out) if out else s, eff
+
+            def strip_mentions_for_title(text):
+                if not text:
+                    return ""
+                cleaned = re.sub(r"@\\[[^\\]]*\\]", "", text)
+                cleaned = " ".join(cleaned.split()).strip()
+                return cleaned
+
+            def shorten_path_mentions(text):
+                if not text:
+                    return text
+                def repl(m):
+                    inner = m.group(1).strip()
+                    if "/" in inner or "\\\\" in inner:
+                        base = re.split(r"[/\\\\]", inner.rstrip("/\\\\"))[-1]
+                        return f"@{base}" if base else m.group(0)
+                    return m.group(0)
+                return re.sub(r"@\\[([^\\]]+)\\]", repl, text)
+
+            def lookup_summary_title(cid):
+                if not cid:
+                    return None
+                db_path = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
+                if not os.path.isfile(db_path):
+                    return None
+                try:
+                    import sqlite3
+                    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+                    row = con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1", (cid,)).fetchone()
+                    con.close()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        return row[0].strip()
+                except Exception:
+                    pass
+                return None
+
+            if not conv_title and conv_id:
+                conv_title = lookup_summary_title(conv_id)
+
             if tpath and os.path.isfile(tpath):
                 try:
                     with open(tpath, "r", encoding="utf-8", errors="ignore") as f:
-                        lines = f.readlines()[-120:]
+                        all_lines = f.readlines()
+                    lines = all_lines[-200:]
+                    first_user_req = None
+                    fallback_mention_title = None
+                    if not conv_title:
+                        for line in all_lines:
+                            if "<USER_REQUEST>" in line and not first_user_req:
+                                try:
+                                    o0 = json.loads(line)
+                                    c0 = o0.get("content") or ""
+                                    m0 = re.search(r"<USER_REQUEST>\\s*(.*?)\\s*</USER_REQUEST>", c0, re.S)
+                                    if m0 and m0.group(1).strip():
+                                        raw_req = m0.group(1).strip()
+                                        prose = strip_mentions_for_title(raw_req)
+                                        if prose:
+                                            first_user_req = prose.splitlines()[0][:80]
+                                        elif not fallback_mention_title:
+                                            mm = re.search(r"@\\[([^\\]]+)\\]", raw_req)
+                                            if mm:
+                                                inner = mm.group(1).strip()
+                                                fallback_mention_title = re.split(r"[/\\\\]", inner.rstrip("/\\\\"))[-1][:80]
+                                except Exception:
+                                    pass
+                                if first_user_req:
+                                    break
                     for line in reversed(lines):
                         line = line.strip()
                         if not line.startswith("{"):
@@ -205,32 +332,33 @@ final class AntigravityService: ObservableObject {
                                 v = obj["message"].get("model")
                                 if isinstance(v, str) and v.strip():
                                     raw_model = v.strip()
+                            if not raw_model and isinstance(obj.get("content"), str) and "Model Selection" in obj["content"]:
+                                ms = re.search(r"Model Selection[^:]*:\\s*([^\\n<]+)", obj["content"])
+                                if ms:
+                                    raw_model = ms.group(1).strip()
                         if not effort:
                             for ek in ("effort", "thinkingEffort", "thinking_effort"):
                                 v = obj.get(ek)
                                 if isinstance(v, str) and v.strip():
                                     effort = v.strip()
                                     break
-                            if not effort and isinstance(obj.get("settings"), dict):
-                                v = obj["settings"].get("effort") or obj["settings"].get("thinkingEffort")
-                                if isinstance(v, str) and v.strip():
-                                    effort = v.strip()
                         if not prompt:
-                            role = (obj.get("role") or obj.get("type") or "").lower()
-                            if role in ("user", "human"):
-                                c = obj.get("content") or obj.get("text") or obj.get("prompt")
+                            c = obj.get("content") or obj.get("text") or obj.get("prompt")
+                            if isinstance(c, str) and "<USER_REQUEST>" in c:
+                                m = re.search(r"<USER_REQUEST>\\s*(.*?)\\s*</USER_REQUEST>", c, re.S)
+                                if m and m.group(1).strip():
+                                    prompt = shorten_path_mentions(m.group(1).strip())
+                            elif (obj.get("role") or obj.get("type") or "").lower() in ("user", "human"):
                                 if isinstance(c, str) and c.strip():
-                                    prompt = c.strip()
-                                elif isinstance(obj.get("message"), dict):
-                                    mc = obj["message"].get("content")
-                                    if isinstance(mc, str) and mc.strip():
-                                        prompt = mc.strip()
-                        if raw_model and prompt and conv_title:
+                                    prompt = shorten_path_mentions(c.strip())
+                        if raw_model and prompt and (conv_title or first_user_req):
                             break
+                    if not conv_title:
+                        conv_title = first_user_req or fallback_mention_title
                 except Exception:
                     pass
 
-            model_clean, effort_clean = split_model_effort(raw_model, effort)
+            model_clean, effort_clean = format_slug(raw_model, effort)
             payload = {
                 "provider": "Antigravity",
                 "model": model_clean or "Antigravity Auto",
@@ -301,13 +429,34 @@ final class AntigravityService: ObservableObject {
         }
 
         let rawModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let modelClean = (!rawModel.isEmpty && rawModel != "Antigravity Auto") ? rawModel : (lastHookModel ?? (rawModel.isEmpty ? "Antigravity" : rawModel))
+        let brainFallback = Self.readLatestBrainMetadata()
+        let parsedIncoming = Self.formatModelAndEffort(rawModel)
+        let modelClean: String
+        if !rawModel.isEmpty && rawModel != "Antigravity Auto" {
+            modelClean = parsedIncoming.model
+        } else if let bm = brainFallback?.model, !bm.isEmpty {
+            modelClean = bm
+        } else {
+            modelClean = lastHookModel ?? "Antigravity"
+        }
         let rawEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let effortClean = (!rawEffort.isEmpty && rawEffort != "Auto") ? rawEffort : Self.parseEffort(from: modelClean)
+        let effortClean: String
+        if !rawEffort.isEmpty && rawEffort != "Auto" {
+            effortClean = rawEffort
+        } else if let pe = parsedIncoming.effort {
+            effortClean = pe
+        } else if let be = brainFallback?.effort, !be.isEmpty {
+            effortClean = be
+        } else {
+            effortClean = Self.parseEffort(from: modelClean)
+        }
         let scopeClean = scope?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Stop"
-        let convId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let convTitle = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prompt = promptContent?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let convId = (conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? brainFallback?.conversationId
+        let convTitle = (conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? brainFallback?.title
+        let prompt = (promptContent?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? brainFallback?.prompt
         let resolvedSurface = (surface?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Antigravity IDE"
 
         // Cache latest hook metadata for ~5 minutes so quota delta events get exact model/prompt/title
@@ -716,51 +865,66 @@ final class AntigravityService: ObservableObject {
                     let resolvedConvId = (freshHook ? self.lastHookConvId : nil) ?? brainMeta?.conversationId
                     let resolvedTitle = (freshHook ? self.lastHookTitle : nil) ?? brainMeta?.title
                     let resolvedPrompt = (freshHook ? self.lastHookPrompt : nil) ?? brainMeta?.prompt
+                    let resolvedModel = (freshHook ? self.lastHookModel : nil) ?? brainMeta?.model
+                    let resolvedEffort = (freshHook ? self.lastHookEffort : nil) ?? brainMeta?.effort
 
-                    for q in mergedModels {
-                        if let prev = self.lastModelPercents[q.label], abs(round2(q.usedPercent - prev)) >= 0.05 {
-                            self.db.recordEvent(NewUsageEvent(
-                                provider: "Antigravity",
-                                accountId: primaryAcctId,
-                                accountLabel: primaryAcctLabel,
-                                model: q.label,
-                                effort: q.effort,
-                                scope: "AGY · \(q.label)",
-                                conversationId: resolvedConvId,
-                                conversationTitle: resolvedTitle,
-                                promptContent: resolvedPrompt,
-                                surface: surface,
-                                oldPercent: prev,
-                                newPercent: q.usedPercent,
-                                resetsAt: q.resetsAt
-                            ))
-                        }
-                        self.lastModelPercents[q.label] = q.usedPercent
-                    }
-
-                    for g in mergedQuotaGroups {
-                        for w in g.windows {
-                            let key = "\(g.name) · \(w.label)"
-                            if let prev = self.lastModelPercents[key], abs(round2(w.usedPercent - prev)) >= 0.05, changedModels.isEmpty {
-                                let deltaModel = (freshHook ? self.lastHookModel : nil) ?? g.name
-                                let deltaEffort = (freshHook ? self.lastHookEffort : nil) ?? "Standard"
-                                self.db.recordEvent(NewUsageEvent(
-                                    provider: "Antigravity",
-                                    accountId: primaryAcctId,
-                                    accountLabel: primaryAcctLabel,
-                                    model: deltaModel,
-                                    effort: deltaEffort,
-                                    scope: key,
-                                    conversationId: resolvedConvId,
-                                    conversationTitle: resolvedTitle,
-                                    promptContent: resolvedPrompt,
-                                    surface: surface,
-                                    oldPercent: prev,
-                                    newPercent: w.usedPercent,
-                                    resetsAt: w.resetsAt
-                                ))
+                    if !mergedQuotaGroups.isEmpty {
+                        // When real quotaGroups (Gemini Models / Claude and GPT models) are present,
+                        // record ONLY 1 clean event per changed quota window (never spam duplicate per-model bucket rows).
+                        for g in mergedQuotaGroups {
+                            for w in g.windows {
+                                let key = "\(g.name) · \(w.label)"
+                                if let prev = self.lastModelPercents[key], abs(round2(w.usedPercent - prev)) >= 0.05 {
+                                    self.db.recordEvent(NewUsageEvent(
+                                        provider: "Antigravity",
+                                        accountId: primaryAcctId,
+                                        accountLabel: primaryAcctLabel,
+                                        model: resolvedModel ?? g.name,
+                                        effort: resolvedEffort ?? "Standard",
+                                        scope: key,
+                                        conversationId: resolvedConvId,
+                                        conversationTitle: resolvedTitle,
+                                        promptContent: resolvedPrompt,
+                                        surface: surface,
+                                        oldPercent: prev,
+                                        newPercent: w.usedPercent,
+                                        resetsAt: w.resetsAt
+                                    ))
+                                }
+                                self.lastModelPercents[key] = w.usedPercent
                             }
-                            self.lastModelPercents[key] = w.usedPercent
+                        }
+                        // Keep per-model baselines updated without recording duplicate rows
+                        for q in mergedModels {
+                            self.lastModelPercents[q.label] = q.usedPercent
+                        }
+                    } else {
+                        // Fallback when quotaGroups are unavailable: deduplicate shared-bucket models
+                        // that changed by the exact same (delta, newPercent) in this poll cycle.
+                        var seenBucketDelta = Set<String>()
+                        for q in mergedModels {
+                            if let prev = self.lastModelPercents[q.label], abs(round2(q.usedPercent - prev)) >= 0.05 {
+                                let delta = round2(q.usedPercent - prev)
+                                let bucketKey = "\(fmt2(delta))|\(fmt2(q.usedPercent))"
+                                if seenBucketDelta.insert(bucketKey).inserted {
+                                    self.db.recordEvent(NewUsageEvent(
+                                        provider: "Antigravity",
+                                        accountId: primaryAcctId,
+                                        accountLabel: primaryAcctLabel,
+                                        model: resolvedModel ?? q.label,
+                                        effort: resolvedEffort ?? q.effort,
+                                        scope: "AGY · \(resolvedModel ?? q.label)",
+                                        conversationId: resolvedConvId,
+                                        conversationTitle: resolvedTitle,
+                                        promptContent: resolvedPrompt,
+                                        surface: surface,
+                                        oldPercent: prev,
+                                        newPercent: q.usedPercent,
+                                        resetsAt: q.resetsAt
+                                    ))
+                                }
+                            }
+                            self.lastModelPercents[q.label] = q.usedPercent
                         }
                     }
 
@@ -906,23 +1070,39 @@ final class AntigravityService: ObservableObject {
                 }
 
                 let modelsRoot = (try? JSONSerialization.jsonObject(with: modelsData) as? [String: Any]) ?? [:]
-                var quotas: [AntigravityModelQuota] = []
+                var rawCandidates: [(quota: AntigravityModelQuota, recommended: Bool)] = []
                 var seen = Set<String>()
+
+                let shouldSkipModel: (String, [String: Any]) -> Bool = { modelId, info in
+                    if (info["isInternal"] as? Bool) == true { return true }
+                    if (info["isHidden"] as? Bool) == true { return true }
+                    if (info["deprecated"] as? Bool) == true || (info["isDeprecated"] as? Bool) == true { return true }
+                    let lowerId = modelId.lowercased()
+                    if lowerId.hasPrefix("tab_") || lowerId.contains("autocomplete") || lowerId.contains("embedding") {
+                        return true
+                    }
+                    let dn = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if dn.isEmpty { return true }
+                    return false
+                }
 
                 if let modelDict = modelsRoot["models"] as? [String: [String: Any]] {
                     for (modelId, info) in modelDict.sorted(by: { $0.key < $1.key }) {
+                        if shouldSkipModel(modelId, info) { continue }
                         guard let qi = info["quotaInfo"] as? [String: Any],
                               let rawRem = ((qi["remainingFraction"] ?? qi["remaining_fraction"]) as? NSNumber)?.doubleValue else { continue }
                         let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                             ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                             ?? modelId
                         let cleanLabel = label.isEmpty ? modelId : label
-                        guard seen.insert(cleanLabel).inserted else { continue }
+                        guard seen.insert(cleanLabel.lowercased()).inserted else { continue }
                         let remFrac = min(max(rawRem, 0.0), 1.0)
                         let remPct = remFrac * 100.0
                         let usedPct = max(0.0, min(100.0, 100.0 - remPct))
                         let resetsAt = (qi["resetTime"] as? String) ?? (qi["reset_time"] as? String)
-                        quotas.append(AntigravityModelQuota(
+                        let isRec = (info["recommended"] as? Bool) ?? false
+                        rawCandidates.append((AntigravityModelQuota(
                             id: modelId,
                             label: cleanLabel,
                             effort: Self.parseEffort(from: cleanLabel),
@@ -930,23 +1110,25 @@ final class AntigravityService: ObservableObject {
                             remainingPercent: remPct,
                             resetsAt: resetsAt,
                             resetDate: parseISO(resetsAt)
-                        ))
+                        ), isRec))
                     }
                 } else if let modelArr = modelsRoot["models"] as? [[String: Any]] {
                     for info in modelArr {
+                        let modelId = (info["model"] as? String) ?? (info["id"] as? String) ?? UUID().uuidString
+                        if shouldSkipModel(modelId, info) { continue }
                         let qi = (info["quotaInfo"] as? [String: Any]) ?? info
                         guard let rawRem = ((qi["remainingFraction"] ?? qi["remaining_fraction"]) as? NSNumber)?.doubleValue else { continue }
-                        let modelId = (info["model"] as? String) ?? (info["id"] as? String) ?? UUID().uuidString
                         let label = (info["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                             ?? (info["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                             ?? modelId
                         let cleanLabel = label.isEmpty ? modelId : label
-                        guard seen.insert(cleanLabel).inserted else { continue }
+                        guard seen.insert(cleanLabel.lowercased()).inserted else { continue }
                         let remFrac = min(max(rawRem, 0.0), 1.0)
                         let remPct = remFrac * 100.0
                         let usedPct = max(0.0, min(100.0, 100.0 - remPct))
                         let resetsAt = (qi["resetTime"] as? String) ?? (qi["reset_time"] as? String)
-                        quotas.append(AntigravityModelQuota(
+                        let isRec = (info["recommended"] as? Bool) ?? false
+                        rawCandidates.append((AntigravityModelQuota(
                             id: modelId,
                             label: cleanLabel,
                             effort: Self.parseEffort(from: cleanLabel),
@@ -954,10 +1136,12 @@ final class AntigravityService: ObservableObject {
                             remainingPercent: remPct,
                             resetsAt: resetsAt,
                             resetDate: parseISO(resetsAt)
-                        ))
+                        ), isRec))
                     }
                 }
 
+                let hasRecommended = rawCandidates.contains { $0.recommended }
+                var quotas = (hasRecommended ? rawCandidates.filter { $0.recommended } : rawCandidates).map(\.quota)
                 quotas.sort { $0.label < $1.label }
                 if !quotas.isEmpty {
                     return (planInfo, quotas, projectId)
@@ -1415,54 +1599,280 @@ final class AntigravityService: ObservableObject {
         return "Auto"
     }
 
-    private nonisolated static func readLatestBrainMetadata() -> (conversationId: String, title: String?, prompt: String?)? {
-        let brainURL = FileManager.default.homeDirectoryForCurrentUser
+    nonisolated static func formatModelAndEffort(_ raw: String) -> (model: String, effort: String?) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return ("Antigravity", nil) }
+
+        // Handle "Gemini Neon (Medium)"
+        if let open = s.lastIndex(of: "("), let close = s.lastIndex(of: ")"), open < close {
+            let inside = String(s[s.index(after: open)..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = String(s[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inside.isEmpty && !base.isEmpty {
+                return (base, inside.prefix(1).uppercased() + inside.dropFirst().lowercased())
+            }
+        }
+
+        // Handle slug like "gemini-4-neon-medium" or "claude-opus-5-5-high"
+        if s.contains("-") {
+            var parts = s.split(separator: "-").map(String.init)
+            let effortMap: [String: String] = [
+                "xhigh": "Extra High", "max": "Max", "high": "High",
+                "medium": "Medium", "med": "Medium", "low": "Low",
+                "minimal": "Minimal", "fast": "Fast"
+            ]
+            var detectedEffort: String?
+            if let last = parts.last?.lowercased(), let mapped = effortMap[last] {
+                detectedEffort = mapped
+                parts.removeLast()
+            }
+            var out: [String] = []
+            var i = 0
+            while i < parts.count {
+                let p = parts[i]
+                if p.allSatisfy(\.isNumber), i + 1 < parts.count, parts[i + 1].allSatisfy(\.isNumber) {
+                    out.append("\(p).\(parts[i + 1])")
+                    i += 2
+                } else {
+                    out.append(p.prefix(1).uppercased() + p.dropFirst())
+                    i += 1
+                }
+            }
+            return (out.isEmpty ? s : out.joined(separator: " "), detectedEffort)
+        }
+
+        return (s, nil)
+    }
+
+    private nonisolated static func extractTag(_ tag: String, from text: String) -> String? {
+        guard let startRange = text.range(of: "<\(tag)>"),
+              let endRange = text.range(of: "</\(tag)>", range: startRange.upperBound..<text.endIndex) else {
+            return nil
+        }
+        let body = String(text[startRange.upperBound..<endRange.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? nil : body
+    }
+
+    private nonisolated static func stripMentionsForTitle(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"@\[[^\]]*\]"#) else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        return stripped
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private nonisolated static func shortenPathMentions(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"@\[([^\]]+)\]"#) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for m in matches.reversed() {
+            guard m.numberOfRanges >= 2,
+                  let fullRange = Range(m.range(at: 0), in: out),
+                  let innerRange = Range(m.range(at: 1), in: out) else { continue }
+            let inner = String(out[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.contains("/") || inner.contains("\\") {
+                let parts = inner.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+                    .components(separatedBy: CharacterSet(charactersIn: "/\\"))
+                if let base = parts.last, !base.isEmpty {
+                    out.replaceSubrange(fullRange, with: "@\(base)")
+                }
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func extractFirstMentionBasename(_ text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"@\[([^\]]+)\]"#),
+              let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              m.numberOfRanges >= 2,
+              let innerRange = Range(m.range(at: 1), in: text) else {
+            return nil
+        }
+        let inner = String(text[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = inner.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            .components(separatedBy: CharacterSet(charactersIn: "/\\"))
+            .last ?? inner
+        return base.isEmpty ? nil : base
+    }
+
+    private nonisolated static func lookupConversationSummaryTitle(conversationId: String) -> String? {
+        let dbURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+              let db else {
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 300)
+
+        let sql = "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        conversationId.withCString { cStr in
+            _ = sqlite3_bind_text(stmt, 1, cStr, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
+            let t = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+        }
+        return nil
+    }
+
+    private nonisolated static func readLatestBrainMetadata() -> (conversationId: String, title: String?, prompt: String?, model: String?, effort: String?)? {
+        let fm = FileManager.default
+        let brainURL = fm.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
-        guard let dirs = try? FileManager.default.contentsOfDirectory(
+        guard let dirs = try? fm.contentsOfDirectory(
             at: brainURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        let latestDir = dirs
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .max { a, b in
-                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return da < db
-            }
-
-        guard let dir = latestDir else { return nil }
-        let convId = dir.lastPathComponent
-
-        var title: String?
-        let taskURL = dir.appendingPathComponent("task.md")
-        if let taskText = try? String(contentsOf: taskURL, encoding: .utf8) {
-            if let firstLine = taskText.split(separator: "\n").first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-                title = firstLine.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespaces)
+        // Gather top 15 recently modified transcript.jsonl files (within last 30 minutes)
+        let now = Date()
+        var candidates: [(dir: URL, transcript: URL, mtime: Date)] = []
+        for dir in dirs {
+            let tURL = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            guard fm.fileExists(atPath: tURL.path) else { continue }
+            let mtime = (try? tURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if now.timeIntervalSince(mtime) < 1800 {
+                candidates.append((dir, tURL, mtime))
             }
         }
+        candidates.sort { $0.mtime > $1.mtime }
 
-        var prompt: String?
-        let transcriptURL = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-        if let raw = try? String(contentsOf: transcriptURL, encoding: .utf8) {
-            for line in raw.split(separator: "\n").reversed() {
+        struct ParsedTranscript {
+            let convId: String
+            let title: String?
+            let prompt: String
+            let promptTs: String
+            let model: String?
+            let effort: String?
+        }
+
+        // Pick the conversation with the STRICTLY NEWEST <USER_REQUEST> timestamp
+        // (skips swarm worker/subagent transcripts that have no <USER_REQUEST>).
+        var best: ParsedTranscript?
+
+        for cand in candidates.prefix(15) {
+            guard let raw = try? String(contentsOf: cand.transcript, encoding: .utf8) else { continue }
+            let lines = raw.split(separator: "\n")
+
+            var latestPrompt: String?
+            var latestPromptTs: String = ""
+            var latestModel: String?
+            var latestEffort: String?
+
+            // Scan tail backwards to get the LAST <USER_REQUEST> and LAST PLANNER_RESPONSE.model
+            for line in lines.suffix(250).reversed() {
                 guard let data = line.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (obj["role"] as? String) == "user" || (obj["type"] as? String) == "user"
-                else { continue }
-                if let content = obj["content"] as? String, !content.isEmpty {
-                    prompt = content
-                    break
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+                if latestModel == nil {
+                    if let m = obj["model"] as? String, !m.isEmpty {
+                        let formatted = formatModelAndEffort(m)
+                        latestModel = formatted.model
+                        if latestEffort == nil { latestEffort = formatted.effort }
+                    } else if let content = obj["content"] as? String,
+                              let r = content.range(of: "Model Selection") {
+                        let tail = String(content[r.upperBound...])
+                        if let colon = tail.firstIndex(of: ":") {
+                            let val = String(tail[tail.index(after: colon)...])
+                                .split(whereSeparator: { $0 == "\n" || $0 == "<" })
+                                .first
+                                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                            if let val, !val.isEmpty {
+                                let formatted = formatModelAndEffort(val)
+                                latestModel = formatted.model
+                                if latestEffort == nil { latestEffort = formatted.effort }
+                            }
+                        }
+                    }
                 }
-                if let text = obj["text"] as? String, !text.isEmpty {
-                    prompt = text
-                    break
+
+                if latestPrompt == nil {
+                    if let content = obj["content"] as? String, content.contains("<USER_REQUEST>"),
+                       let req = extractTag("USER_REQUEST", from: content) {
+                        latestPrompt = req
+                        latestPromptTs = (obj["created_at"] as? String) ?? ""
+                    }
+                }
+
+                if latestModel != nil && latestPrompt != nil { break }
+            }
+
+            guard let prompt = latestPrompt, !latestPromptTs.isEmpty else { continue }
+
+            // Only parse title if this candidate beats our current best timestamp
+            if let currentBest = best, latestPromptTs <= currentBest.promptTs {
+                continue
+            }
+
+            let convId = cand.dir.lastPathComponent
+            var title: String? = lookupConversationSummaryTitle(conversationId: convId)
+            if title == nil {
+                let taskURL = cand.dir.appendingPathComponent("task.md")
+                if let taskText = try? String(contentsOf: taskURL, encoding: .utf8) {
+                    if let firstLine = taskText.split(separator: "\n").first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                        let t = firstLine.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespaces)
+                        if !t.isEmpty { title = t }
+                    }
                 }
             }
+            if title == nil, let items = try? fm.contentsOfDirectory(at: cand.dir, includingPropertiesForKeys: nil) {
+                for item in items where item.lastPathComponent.hasSuffix(".metadata.json") {
+                    if let d = try? Data(contentsOf: item),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        let candTitle = (obj["title"] as? String) ?? (obj["summary"] as? String)
+                        if let t = candTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                            title = String(t.prefix(80))
+                            break
+                        }
+                    }
+                }
+            }
+            if title == nil {
+                var fallbackBasename: String?
+                for line in lines {
+                    if line.contains("<USER_REQUEST>"),
+                       let data = line.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let content = obj["content"] as? String,
+                       let req = extractTag("USER_REQUEST", from: content) {
+                        let prose = stripMentionsForTitle(req)
+                        if !prose.isEmpty {
+                            title = String(prose.prefix(80))
+                            break
+                        } else if fallbackBasename == nil {
+                            fallbackBasename = extractFirstMentionBasename(req)
+                        }
+                    }
+                }
+                if title == nil { title = fallbackBasename }
+            }
+
+            best = ParsedTranscript(
+                convId: convId,
+                title: title,
+                prompt: shortenPathMentions(prompt),
+                promptTs: latestPromptTs,
+                model: latestModel,
+                effort: latestEffort
+            )
         }
 
-        return (convId, title, prompt)
+        guard let b = best else { return nil }
+        return (b.convId, b.title, b.prompt, b.model, b.effort)
     }
 
     private nonisolated func parseISO(_ s: String?) -> Date? {

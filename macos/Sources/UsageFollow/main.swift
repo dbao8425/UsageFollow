@@ -12,6 +12,7 @@ private enum TickerProvider: String, CaseIterable {
 private struct ProviderUsageSnapshot {
     var used5h: Double?
     var used7d: Double?
+    var shortTag5h: String = "5h"
     var longTag: String = "1w"
 }
 
@@ -38,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let popover = NSPopover()
     var cancel = Set<AnyCancellable>()
 
-    private var lastSnapshots: [TickerProvider: ProviderUsageSnapshot] = [:]
+    private var lastSnapshots: [String: ProviderUsageSnapshot] = [:]
     private var tickerWorkItems: [DispatchWorkItem] = []
     private var iconCache: [TickerProvider: NSImage] = [:]
 
@@ -245,49 +246,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), rounded1)
     }
 
-    private func currentSnapshot(for provider: TickerProvider) -> ProviderUsageSnapshot {
-        switch provider {
-        case .claude:
-            let enabled = claudeService.accounts.filter(\.enabled)
-            let u5 = enabled.compactMap { $0.usage?.five_hour?.percent }.max()
-            let u7 = enabled.compactMap { $0.usage?.seven_day?.percent }.max()
-            return ProviderUsageSnapshot(used5h: u5, used7d: u7)
-        case .antigravity:
-            guard agyService.connected else { return ProviderUsageSnapshot(used5h: nil, used7d: nil) }
-            let windows = agyService.quotaGroups.flatMap(\.windows)
-            let w5 = windows
-                .filter { $0.label.lowercased().contains("5h") }
-                .map(\.usedPercent)
-                .max()
-            let w7 = windows
-                .filter { $0.label.lowercased().contains("week") }
-                .map(\.usedPercent)
-                .max()
-            return ProviderUsageSnapshot(used5h: w5 ?? agyService.maxUsedPercent, used7d: w7)
-        case .gemini:
-            let enabled = geminiService.accounts.filter(\.enabled)
-            let u5 = enabled.compactMap(\.fiveHourPercent).max()
-            let u7 = enabled.compactMap(\.sevenDayPercent).max()
-            return ProviderUsageSnapshot(used5h: u5, used7d: u7)
-        case .chatgpt:
-            guard chatgptService.signedIn else { return ProviderUsageSnapshot(used5h: nil, used7d: nil) }
+    private func currentTracks() -> [(key: String, provider: TickerProvider, snapshot: ProviderUsageSnapshot)] {
+        var tracks: [(String, TickerProvider, ProviderUsageSnapshot)] = []
+
+        // 1. Claude
+        let enabledClaude = claudeService.accounts.filter(\.enabled)
+        let c5 = enabledClaude.compactMap { $0.usage?.five_hour?.percent }.max()
+        let c7 = enabledClaude.compactMap { $0.usage?.seven_day?.percent }.max()
+        tracks.append(("claude", .claude, ProviderUsageSnapshot(used5h: c5, used7d: c7)))
+
+        // 2. Antigravity — track each quota group independently so Gemini Models & Claude/GPT never mask each other
+        if agyService.connected {
+            if !agyService.quotaGroups.isEmpty {
+                for grp in agyService.quotaGroups {
+                    let lowerName = grp.name.lowercased()
+                    let isClaudeGroup = lowerName.contains("claude") || lowerName.contains("gpt")
+                    let key = isClaudeGroup ? "antigravity_claude" : "antigravity_gemini"
+                    let prefix = isClaudeGroup ? "Claude" : "Gemini"
+                    let w5 = grp.windows.first(where: { $0.label.lowercased().contains("5h") })?.usedPercent
+                    let w7 = grp.windows.first(where: { $0.label.lowercased().contains("week") })?.usedPercent
+                    tracks.append((
+                        key,
+                        .antigravity,
+                        ProviderUsageSnapshot(
+                            used5h: w5,
+                            used7d: w7,
+                            shortTag5h: "\(prefix) 5h",
+                            longTag: "\(prefix) 1w"
+                        )
+                    ))
+                }
+            } else {
+                tracks.append(("antigravity", .antigravity, ProviderUsageSnapshot(used5h: agyService.maxUsedPercent, used7d: nil)))
+            }
+        }
+
+        // 3. Gemini
+        let enabledGemini = geminiService.accounts.filter(\.enabled)
+        let g5 = enabledGemini.compactMap(\.fiveHourPercent).max()
+        let g7 = enabledGemini.compactMap(\.sevenDayPercent).max()
+        tracks.append(("gemini", .gemini, ProviderUsageSnapshot(used5h: g5, used7d: g7)))
+
+        // 4. ChatGPT
+        if chatgptService.signedIn {
             let u5 = chatgptService.fiveHourWindow?.usedPercent
             let uLong = chatgptService.longWindow?.usedPercent
             let tag = chatgptService.longWindowShortTag
-            return ProviderUsageSnapshot(used5h: u5, used7d: uLong, longTag: tag)
+            tracks.append(("chatgpt", .chatgpt, ProviderUsageSnapshot(used5h: u5, used7d: uLong, shortTag5h: "5h", longTag: tag)))
         }
+
+        return tracks
     }
 
     private func checkUsageChangesAndAnimate() {
         var latestEvent: TickerEvent?
 
-        for provider in TickerProvider.allCases {
-            let cur = currentSnapshot(for: provider)
+        for (trackKey, provider, cur) in currentTracks() {
             guard cur.used5h != nil || cur.used7d != nil else { continue }
 
-            guard var prev = lastSnapshots[provider] else {
+            guard var prev = lastSnapshots[trackKey] else {
                 // First observation establishes baseline only (never fire on startup hydration)
-                lastSnapshots[provider] = cur
+                lastSnapshots[trackKey] = cur
                 continue
             }
 
@@ -305,11 +324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Update baseline values (only overwrite with non-nil readings)
             if let u5 = cur.used5h { prev.used5h = u5 }
             if let u7 = cur.used7d { prev.used7d = u7 }
+            prev.shortTag5h = cur.shortTag5h
             prev.longTag = cur.longTag
-            lastSnapshots[provider] = prev
+            lastSnapshots[trackKey] = prev
 
             guard d5 != nil || d7 != nil else { continue }
 
+            let tag5h = prev.shortTag5h
             let longTag = prev.longTag
             let rem5 = prev.used5h.map { max(0.0, min(100.0, 100.0 - $0)) }
             let rem7 = prev.used7d.map { max(0.0, min(100.0, 100.0 - $0)) }
@@ -318,11 +339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let delta5 = d5, let new5 = cur.used5h {
                 let isReset = (new5 <= 0.05 && delta5 < 0) || (delta5 <= -15.0)
                 if isReset {
-                    step1 = "Reset! (5h)"
+                    step1 = "Reset! (\(tag5h))"
                 } else if delta5 > 0 {
-                    step1 = "-\(compactPct(delta5)) (5h)"
+                    step1 = "-\(compactPct(delta5)) (\(tag5h))"
                 } else {
-                    step1 = "+\(compactPct(abs(delta5))) (5h)"
+                    step1 = "+\(compactPct(abs(delta5))) (\(tag5h))"
                 }
             } else if let delta7 = d7, let new7 = cur.used7d {
                 let isReset = (new7 <= 0.05 && delta7 < 0) || (delta7 <= -15.0)
@@ -340,10 +361,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let step2: String?
             let step3: String?
             if let r5 = rem5, let r7 = rem7 {
-                step2 = "còn \(compactPct(r5)) (5h)"
+                step2 = "còn \(compactPct(r5)) (\(tag5h))"
                 step3 = "còn \(compactPct(r7)) (\(longTag))"
             } else if let r5 = rem5 {
-                step2 = "còn \(compactPct(r5)) (5h)"
+                step2 = "còn \(compactPct(r5)) (\(tag5h))"
                 step3 = nil
             } else if let r7 = rem7 {
                 step2 = "còn \(compactPct(r7)) (\(longTag))"

@@ -832,6 +832,46 @@ impl UsageService {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Claude".to_string());
 
+        let explicit_effort = detail
+            .as_ref()
+            .and_then(|d| {
+                d.get("settings")
+                    .and_then(|s| {
+                        s.get("effort_level")
+                            .or_else(|| s.get("effort"))
+                            .or_else(|| s.get("reasoning_effort"))
+                            .or_else(|| s.get("thinking_effort"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| {
+                        d.get("effort_level")
+                            .or_else(|| d.get("effort"))
+                            .or_else(|| d.get("reasoning_effort"))
+                            .and_then(|v| v.as_str())
+                    })
+            })
+            .or_else(|| {
+                messages.and_then(|msgs| {
+                    msgs.iter().rev().find_map(|m| {
+                        m.get("effort")
+                            .or_else(|| m.get("effort_level"))
+                            .or_else(|| m.get("reasoning_effort"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                m.get("output_config")
+                                    .and_then(|c| c.get("effort"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .or_else(|| {
+                                m.get("thinkingMetadata")
+                                    .and_then(|t| t.get("level"))
+                                    .and_then(|v| v.as_str())
+                            })
+                    })
+                })
+            })
+            .and_then(normalize_claude_effort);
+
         let thinking_in_settings = detail
             .as_ref()
             .and_then(|d| d.get("settings"))
@@ -856,7 +896,9 @@ impl UsageService {
             })
             .unwrap_or(false);
 
-        let effort = if thinking_in_settings || thinking_in_messages {
+        let effort = if let Some(e) = explicit_effort {
+            e
+        } else if thinking_in_settings || thinking_in_messages {
             "Extended Thinking".to_string()
         } else {
             "Standard".to_string()
@@ -927,6 +969,25 @@ impl UsageService {
 
 fn email_opt(e: Option<String>) -> Option<String> {
     e.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn normalize_claude_effort(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let out = match t.as_str() {
+        "xhigh" | "extra_high" | "extra-high" | "extra high" => "Extra High",
+        "max" | "maximum" => "Max",
+        "high" => "High",
+        "medium" | "med" => "Medium",
+        "low" => "Low",
+        "minimal" | "min" => "Minimal",
+        "extended" | "thinking" | "extended_thinking" | "extended thinking" => "Extended Thinking",
+        "standard" | "default" | "normal" | "none" | "off" => "Standard",
+        _ => return None,
+    };
+    Some(out.to_string())
 }
 
 fn normalize_session_key(raw: &str) -> String {

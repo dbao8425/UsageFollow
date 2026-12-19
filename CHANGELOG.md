@@ -4,6 +4,24 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.7.6] - 2026-12-19
+
+### Added
+- **Claude Effort Detection (macOS & Windows)**:
+  - Đọc chính xác mức `effort` (`Low` / `Medium` / `High` / `Max` / `Extra High` / `Minimal` / `Extended Thinking` / `Standard`) từ cả **Claude Code** (`perTurnEffort` / `effort` / `~/.claude/settings.json`) và **Claude Web** (`settings.effort_level` / `reasoning_effort` / `paprika_mode` / thinking blocks).
+- **Antigravity Independent Menu Bar Tracking (macOS)**:
+  - Theo dõi độc lập 2 nhóm quota **Gemini Models** (`Gemini 5h/1w`) và **Claude and GPT models** (`Claude 5h/1w`) trên thanh menu bar để nhóm này không che khuất biến động của nhóm kia.
+
+### Fixed
+- **Antigravity Real Sidebar Title, Model, Effort & Clean Model List (macOS & Windows)**:
+  - Đọc đúng tiêu đề hội thoại hiển thị trên sidebar từ `~/.gemini/antigravity/conversation_summaries.db`.
+  - Lấy chính xác `model`, `effort` và nội dung `prompt` từ `<USER_REQUEST>` mới nhất trong `transcript.jsonl`, rút gọn mention `@[/path/to/file]` thành `@file`.
+  - Loại bỏ trùng lặp ghi nhận theo từng model bucket, ẩn các model backend nội bộ và gom gọn chi tiết model dưới 2 nhóm quota thực tế.
+- **Gemini Web Extension (`extension/` v2.7.6)**:
+  - Loại bỏ ligature Material Icon (`keyboard_arrow_down`, `expand_more`, ...) khỏi tên model, chuẩn hoá Unicode tiếng Việt (`NFC`), và ánh xạ chính xác 3 mức effort Gemini (`Low` khi nhãn model không ghi mức, `Medium` cho `Trung bình`, `High` cho `Cao`).
+
+---
+
 ## [2.7.5] - 2026-12-12 (Stable)
 
 Phiên bản ổn định đồng bộ toàn bộ tính năng cho **macOS**, **Windows**, và **Companion Browser Extension v2.7.5**.

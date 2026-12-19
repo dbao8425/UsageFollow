@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Local, Utc};
 
 use crate::antigravity_service::extract_effort;
-use crate::usage_service::format_claude_model;
+use crate::usage_service::{format_claude_model, normalize_claude_effort};
 
 #[derive(Debug, Clone, Default)]
 pub struct TokenWindowStats {
@@ -108,6 +108,28 @@ fn capitalize_word(s: &str) -> String {
     }
 }
 
+fn claude_settings_effort() -> Option<String> {
+    let home = std::env::var("USERPROFILE").ok()?;
+    let path = PathBuf::from(home).join(".claude").join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let raw_effort = val
+        .get("effortLevel")
+        .or_else(|| val.get("effort"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("modelSettings").and_then(|ms| {
+                ms.get("effortLevel")
+                    .or_else(|| ms.get("effort"))
+                    .and_then(|v| v.as_str())
+            })
+        })?;
+    normalize_claude_effort(raw_effort).or_else(|| {
+        let c = capitalize_word(raw_effort);
+        (!c.is_empty()).then_some(c)
+    })
+}
+
 fn claude_projects_dir() -> Option<PathBuf> {
     let home = std::env::var("USERPROFILE").ok()?;
     let dir = PathBuf::from(home).join(".claude").join("projects");
@@ -166,7 +188,9 @@ pub fn read_local_summary() -> ClaudeCodeLogSummary {
     let cutoff_7d = now - chrono::Duration::days(7);
     let cutoff_5h = now - chrono::Duration::hours(5);
 
+    let settings_default_effort = claude_settings_effort();
     let mut titles_by_session: HashMap<String, String> = HashMap::new();
+    let mut session_effort: HashMap<String, String> = HashMap::new();
     let mut turns_by_msg_id: HashMap<String, DedupedTurn> = HashMap::new();
 
     for path in &files {
@@ -197,6 +221,25 @@ pub fn read_local_summary() -> ClaudeCodeLogSummary {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| fallback_session.clone());
+
+            if let Some(ev_effort) = obj
+                .get("effort")
+                .or_else(|| obj.get("perTurnEffort"))
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    obj.get("thinkingMetadata")
+                        .and_then(|t| t.get("level"))
+                        .and_then(|v| v.as_str())
+                })
+                .and_then(|s| {
+                    normalize_claude_effort(s).or_else(|| {
+                        let c = capitalize_word(s);
+                        (!c.is_empty()).then_some(c)
+                    })
+                })
+            {
+                session_effort.insert(session_id.clone(), ev_effort);
+            }
 
             if rec_type == "custom-title" {
                 if let Some(title) = obj
@@ -266,14 +309,57 @@ pub fn read_local_summary() -> ClaudeCodeLogSummary {
                 .and_then(|v| v.as_str())
                 .or_else(|| obj.get("perTurnEffort").and_then(|v| v.as_str()))
                 .or_else(|| {
+                    obj.get("thinkingMetadata")
+                        .and_then(|t| t.get("level"))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| {
                     msg.get("output_config")
                         .and_then(|c| c.get("effort"))
                         .and_then(|v| v.as_str())
-                });
+                })
+                .or_else(|| msg.get("effort").and_then(|v| v.as_str()));
+
+            let has_thinking_block = msg
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
+                })
+                .unwrap_or(false)
+                || thinking_tokens > 0
+                || obj
+                    .get("thinkingDurationMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    > 0;
+
             let effort = raw_effort
-                .map(capitalize_word)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| extract_effort(raw_model));
+                .and_then(|s| {
+                    normalize_claude_effort(s).or_else(|| {
+                        let c = capitalize_word(s);
+                        (!c.is_empty()).then_some(c)
+                    })
+                })
+                .or_else(|| session_effort.get(&session_id).cloned())
+                .or_else(|| {
+                    let from_model = extract_effort(raw_model);
+                    if from_model != "Auto" {
+                        Some(from_model)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| settings_default_effort.clone())
+                .unwrap_or_else(|| {
+                    if has_thinking_block {
+                        "Extended Thinking".to_string()
+                    } else {
+                        "Standard".to_string()
+                    }
+                });
 
             let cwd = obj
                 .get("cwd")

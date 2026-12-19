@@ -93,6 +93,7 @@ pub struct AntigravityState {
     pub turn_count_5h: usize,
     pub turn_count_7d: usize,
     last_model_percents: HashMap<String, f64>,
+    last_group_window_percents: HashMap<String, f64>,
 }
 
 impl AntigravityState {
@@ -138,6 +139,8 @@ struct BrainMeta {
     conversation_id: Option<String>,
     conversation_title: Option<String>,
     prompt_content: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 impl AntigravityService {
@@ -185,6 +188,7 @@ impl AntigravityService {
                 turn_count_5h,
                 turn_count_7d,
                 last_model_percents: HashMap::new(),
+                last_group_window_percents: HashMap::new(),
             })),
             db,
             runtime_endpoint: Arc::new(Mutex::new(initial_runtime)),
@@ -246,9 +250,27 @@ $rawModel = Get-StrProp $hook @('modelName', 'model', 'model_name')
 $effort = Get-StrProp $hook @('effort')
 
 $tpath = Get-StrProp $hook @('transcript_path', 'transcriptPath')
+if (-not $tpath -or -not (Test-Path -LiteralPath $tpath)) {
+    try {
+        $brainRoot = Join-Path $env:USERPROFILE '.gemini\antigravity\brain'
+        if (Test-Path -LiteralPath $brainRoot) {
+            $cutoff = (Get-Date).AddMinutes(-10)
+            $newest = Get-ChildItem -Path (Join-Path $brainRoot '*\.system_generated\logs\transcript.jsonl') -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -ge $cutoff } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+            if ($newest) {
+                $tpath = $newest.FullName
+                if (-not $convId) {
+                    $convId = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $tpath)))
+                }
+            }
+        }
+    } catch {}
+}
 if ($tpath -and (Test-Path -LiteralPath $tpath)) {
     try {
-        $lines = Get-Content -LiteralPath $tpath -Tail 120 -Encoding UTF8
+        $lines = Get-Content -LiteralPath $tpath -Tail 150 -Encoding UTF8
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
             $line = [string]$lines[$i]
             if (-not $line -or -not $line.TrimStart().StartsWith('{')) { continue }
@@ -266,11 +288,23 @@ if ($tpath -and (Test-Path -LiteralPath $tpath)) {
                 $effort = Get-StrProp $obj @('effort', 'thinkingEffort', 'thinking_effort')
                 if (-not $effort -and $obj.settings) { $effort = Get-StrProp $obj.settings @('effort', 'thinkingEffort') }
             }
-            if (-not $prompt) {
-                $role = Get-StrProp $obj @('role', 'type')
-                if ($role -and ($role.ToLowerInvariant() -in @('user', 'human'))) {
-                    $prompt = Get-StrProp $obj @('content', 'text', 'prompt')
-                    if (-not $prompt -and $obj.message) { $prompt = Get-StrProp $obj.message @('content') }
+            $contentStr = Get-StrProp $obj @('content', 'text', 'prompt')
+            if ($contentStr) {
+                if (-not $rawModel -and $contentStr -match 'Model Selection[:\s]+([^\r\n<]+)') {
+                    $rawModel = $Matches[1].Trim()
+                }
+                if (-not $prompt) {
+                    if ($contentStr -match '(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>') {
+                        $cand = $Matches[1].Trim()
+                        if ($cand) { $prompt = $cand }
+                    } else {
+                        $src = (Get-StrProp $obj @('source', 'role', 'type'))
+                        if ($src -and ($src.ToUpperInvariant() -in @('USER', 'USER_EXPLICIT', 'USER_INPUT', 'HUMAN'))) {
+                            if (-not $contentStr.StartsWith('The following is a <SYSTEM_MESSAGE>')) {
+                                $prompt = $contentStr
+                            }
+                        }
+                    }
                 }
             }
             if ($rawModel -and $prompt -and $convTitle) { break }
@@ -283,6 +317,23 @@ $effortClean = $effort
 if ($modelClean -and $modelClean -match '^(.*?)\s*\((High|Medium|Low|Extra High|Max|Minimal|Fast|Thinking|Auto|Standard)\)\s*$') {
     $modelClean = $Matches[1].Trim()
     if (-not $effortClean) { $effortClean = $Matches[2].Trim() }
+} elseif ($modelClean -and $modelClean -match '^(.*?)-(xhigh|high|medium|low|max|minimal|fast|thinking)$') {
+    $slugBase = $Matches[1].Trim()
+    $slugEff = $Matches[2].Trim().ToLowerInvariant()
+    if (-not $effortClean) {
+        $effortClean = switch ($slugEff) {
+            'xhigh' { 'Extra High' }
+            'high' { 'High' }
+            'medium' { 'Medium' }
+            'low' { 'Low' }
+            'max' { 'Max' }
+            'minimal' { 'Minimal' }
+            'fast' { 'Fast' }
+            'thinking' { 'Thinking' }
+            default { 'Auto' }
+        }
+    }
+    $modelClean = $slugBase
 }
 if (-not $modelClean) { $modelClean = 'Antigravity Auto' }
 if (-not $effortClean) { $effortClean = 'Auto' }
@@ -797,7 +848,7 @@ Write-Output '{}'
                     });
                 }
 
-                let prev_map = {
+                let (prev_group_map, current_groups, prev_model_map) = {
                     let Ok(mut st) = self.state.lock() else {
                         return;
                     };
@@ -807,8 +858,17 @@ Write-Output '{}'
                         .is_some_and(|prev_id| prev_id != account_id);
                     if switched_account {
                         st.last_model_percents.clear();
+                        st.last_group_window_percents.clear();
                     }
-                    let prev = st.last_model_percents.clone();
+                    let prev_groups = st.last_group_window_percents.clone();
+                    let groups_now = st.quota_groups.clone();
+                    for g in &groups_now {
+                        for w in &g.windows {
+                            let key = format!("{}::{}", g.name, w.label);
+                            st.last_group_window_percents.insert(key, w.used_percent);
+                        }
+                    }
+                    let prev_models = st.last_model_percents.clone();
                     for m in &models {
                         st.last_model_percents
                             .insert(m.label.clone(), m.used_percent);
@@ -823,10 +883,17 @@ Write-Output '{}'
                     st.connection_mode = Some(mode);
                     st.last_updated = Some(Local::now());
                     st.error = None;
-                    prev
+                    (prev_groups, groups_now, prev_models)
                 };
 
-                self.record_delta_events(&account_id, &account_label, &prev_map, &models);
+                self.record_delta_events(
+                    &account_id,
+                    &account_label,
+                    &prev_group_map,
+                    &current_groups,
+                    &prev_model_map,
+                    &models,
+                );
             }
             Err(e) => {
                 let has_cloud_accounts = self
@@ -872,43 +939,148 @@ Write-Output '{}'
         &self,
         account_id: &str,
         account_label: &str,
-        prev_map: &HashMap<String, f64>,
+        prev_group_map: &HashMap<String, f64>,
+        quota_groups: &[AgyQuotaGroup],
+        prev_model_map: &HashMap<String, f64>,
         models: &[AntigravityModelQuota],
     ) {
-        let changed: Vec<(&AntigravityModelQuota, f64)> = models
-            .iter()
-            .filter_map(|m| {
-                let prev = *prev_map.get(&m.label)?;
-                if round2(m.used_percent - prev).abs() >= 0.05 {
-                    Some((m, prev))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if changed.is_empty() {
-            return;
-        }
-
         let detected_surface = surface::detect_surface("Antigravity");
+
+        // Fresh hook metadata (within last 5 minutes)
+        let hook_meta = self.hook_cache.lock().ok().and_then(|hc| {
+            let fresh = hc
+                .last_at
+                .map(|t| (Local::now() - t).num_seconds().abs() <= 300)
+                .unwrap_or(false);
+            if fresh {
+                Some((
+                    hc.last_model.clone(),
+                    hc.last_effort.clone(),
+                    hc.last_conv_id.clone(),
+                    hc.last_title.clone(),
+                    hc.last_prompt.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+
         let brain = read_latest_antigravity_brain_meta();
+
+        let preferred_model = hook_meta
+            .as_ref()
+            .and_then(|h| h.0.clone())
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Antigravity Auto"))
+            .or_else(|| {
+                brain
+                    .as_ref()
+                    .and_then(|b| b.model.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let preferred_effort = hook_meta
+            .as_ref()
+            .and_then(|h| h.1.clone())
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Auto"))
+            .or_else(|| {
+                brain
+                    .as_ref()
+                    .and_then(|b| b.effort.clone())
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Auto"))
+            });
+        let conv_id = hook_meta
+            .as_ref()
+            .and_then(|h| h.2.clone())
+            .or_else(|| brain.as_ref().and_then(|b| b.conversation_id.clone()));
+        let conv_title = hook_meta
+            .as_ref()
+            .and_then(|h| h.3.clone())
+            .or_else(|| brain.as_ref().and_then(|b| b.conversation_title.clone()));
+        let prompt_content = hook_meta
+            .as_ref()
+            .and_then(|h| h.4.clone())
+            .or_else(|| brain.as_ref().and_then(|b| b.prompt_content.clone()));
 
         let Ok(db) = self.db.lock() else {
             return;
         };
 
-        for (m, prev) in changed {
+        // When quota_groups is non-empty, record ONLY from quota_groups (1 clean event per changed window)
+        // so shared-bucket backend models never emit duplicate cards.
+        if !quota_groups.is_empty() {
+            for g in quota_groups {
+                for w in &g.windows {
+                    let key = format!("{}::{}", g.name, w.label);
+                    let Some(&prev) = prev_group_map.get(&key) else {
+                        continue;
+                    };
+                    if round2(w.used_percent - prev).abs() < 0.05 {
+                        continue;
+                    }
+                    let model = preferred_model
+                        .clone()
+                        .unwrap_or_else(|| g.name.clone());
+                    let effort = preferred_effort
+                        .clone()
+                        .unwrap_or_else(|| "Standard".to_string());
+                    let scope = format!("{} · {}", g.name, w.label);
+                    db.record_event(NewUsageEvent {
+                        provider: "Antigravity".to_string(),
+                        account_id: account_id.to_string(),
+                        account_label: account_label.to_string(),
+                        model,
+                        effort,
+                        scope,
+                        conversation_id: conv_id.clone(),
+                        conversation_title: conv_title.clone(),
+                        prompt_content: prompt_content.clone(),
+                        surface: detected_surface.clone(),
+                        old_percent: prev,
+                        new_percent: w.used_percent,
+                        resets_at: (!w.reset_text.trim().is_empty())
+                            .then(|| w.reset_text.clone()),
+                    });
+                }
+            }
+            return;
+        }
+
+        // Fallback when quota_groups is empty: deduplicate shared-bucket models by (delta, new_percent)
+        let mut seen_buckets: HashSet<(i64, i64)> = HashSet::new();
+        for m in models {
+            let Some(&prev) = prev_model_map.get(&m.label) else {
+                continue;
+            };
+            let delta = round2(m.used_percent - prev);
+            if delta.abs() < 0.05 {
+                continue;
+            }
+            let bucket_key = (
+                (delta * 100.0).round() as i64,
+                (round2(m.used_percent) * 100.0).round() as i64,
+            );
+            if !seen_buckets.insert(bucket_key) {
+                continue;
+            }
+            let resolved_model = preferred_model
+                .clone()
+                .unwrap_or_else(|| m.label.clone());
+            let resolved_effort = preferred_effort.clone().unwrap_or_else(|| {
+                if !m.effort.trim().is_empty() && m.effort != "Auto" {
+                    m.effort.clone()
+                } else {
+                    "Standard".to_string()
+                }
+            });
             db.record_event(NewUsageEvent {
                 provider: "Antigravity".to_string(),
                 account_id: account_id.to_string(),
                 account_label: account_label.to_string(),
-                model: m.label.clone(),
-                effort: m.effort.clone(),
+                model: resolved_model,
+                effort: resolved_effort,
                 scope: m.label.clone(),
-                conversation_id: brain.as_ref().and_then(|b| b.conversation_id.clone()),
-                conversation_title: brain.as_ref().and_then(|b| b.conversation_title.clone()),
-                prompt_content: brain.as_ref().and_then(|b| b.prompt_content.clone()),
+                conversation_id: conv_id.clone(),
+                conversation_title: conv_title.clone(),
+                prompt_content: prompt_content.clone(),
                 surface: detected_surface.clone(),
                 old_percent: prev,
                 new_percent: m.used_percent,
@@ -1172,7 +1344,11 @@ fn read_latest_antigravity_brain_meta() -> Option<BrainMeta> {
         return None;
     }
 
-    let mut latest_dir: Option<(std::time::SystemTime, PathBuf, String)> = None;
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(30 * 60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let mut candidates: Vec<(SystemTime, PathBuf, String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(&brain_dir).ok()?.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -1182,46 +1358,244 @@ fn read_latest_antigravity_brain_meta() -> Option<BrainMeta> {
         if name.starts_with('.') {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if latest_dir
-            .as_ref()
-            .is_none_or(|(best_t, _, _)| modified > *best_t)
-        {
-            latest_dir = Some((modified, path, name));
+        let transcript = path
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&transcript) else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if modified < cutoff {
+            continue;
+        }
+        candidates.push((modified, path, name, transcript));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(15);
+
+    // Pick the conversation with the strictly newest actual <USER_REQUEST> timestamp
+    // (skipping subagent/background transcripts that have no user prompt).
+    let mut best: Option<(String, SystemTime, BrainMeta)> = None;
+    for (modified, conv_dir, conv_id, transcript_path) in candidates {
+        let (model, effort, prompt_content, first_prompt_title, latest_prompt_ts) =
+            read_transcript_meta(&transcript_path);
+        if prompt_content.is_none() {
+            continue;
+        }
+        let conversation_title = read_conversation_summary_title(&conv_id)
+            .or_else(|| read_brain_title(&conv_dir))
+            .or_else(|| read_first_transcript_prompt_title(&transcript_path))
+            .or(first_prompt_title)
+            .or_else(|| prompt_content.as_deref().and_then(first_line_title));
+        let meta = BrainMeta {
+            conversation_id: Some(conv_id),
+            conversation_title,
+            prompt_content,
+            model,
+            effort,
+        };
+        let ts_key = latest_prompt_ts.unwrap_or_default();
+        let is_better = match &best {
+            None => true,
+            Some((best_ts, best_mod, _)) => {
+                if !ts_key.is_empty() && !best_ts.is_empty() {
+                    ts_key > *best_ts
+                } else if !ts_key.is_empty() {
+                    true
+                } else if !best_ts.is_empty() {
+                    false
+                } else {
+                    modified > *best_mod
+                }
+            }
+        };
+        if is_better {
+            best = Some((ts_key, modified, meta));
         }
     }
 
-    let (_, conv_dir, conv_id) = latest_dir?;
-    let transcript_path = conv_dir
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
-    let prompt_content = read_latest_user_prompt(&transcript_path);
-    let conversation_title =
-        read_brain_title(&conv_dir).or_else(|| prompt_content.as_deref().and_then(first_line_title));
-
-    Some(BrainMeta {
-        conversation_id: Some(conv_id),
-        conversation_title,
-        prompt_content,
-    })
+    best.map(|(_, _, meta)| meta)
 }
 
-fn read_latest_user_prompt(transcript_path: &Path) -> Option<String> {
-    let mut file = fs::File::open(transcript_path).ok()?;
-    let len = file.metadata().ok()?.len();
+fn extract_tag_inner<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = text.rfind(open_tag)? + open_tag.len();
+    let rest = &text[start..];
+    let end = rest.find(close_tag)?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+fn format_antigravity_model_slug(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    // Check parenthesized effort: "Gemini Neon (Medium)"
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open > 0 {
+            let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+            let eff = extract_effort(inner);
+            if eff != "Auto" {
+                return (trimmed[..open].trim().to_string(), Some(eff));
+            }
+        }
+    }
+
+    // Check hyphenated slug: "gemini-4-neon-medium", "claude-opus-5-5-high"
+    let lower = trimmed.to_ascii_lowercase();
+    let effort_suffixes = [
+        ("-xhigh", "Extra High"),
+        ("-extra-high", "Extra High"),
+        ("-high", "High"),
+        ("-medium", "Medium"),
+        ("-med", "Medium"),
+        ("-low", "Low"),
+        ("-max", "Max"),
+        ("-minimal", "Minimal"),
+        ("-fast", "Fast"),
+        ("-thinking", "Thinking"),
+    ];
+    let mut base = trimmed;
+    let mut effort: Option<String> = None;
+    for (suf, label) in effort_suffixes {
+        if lower.ends_with(suf) && trimmed.len() > suf.len() {
+            base = &trimmed[..trimmed.len() - suf.len()];
+            effort = Some(label.to_string());
+            break;
+        }
+    }
+
+    if !base.contains('-') {
+        return (base.to_string(), effort);
+    }
+
+    // Format slug parts nicely (e.g. "claude-sonnet-5-5" -> "Claude Sonnet 5.5", "gemini-4-neon" -> "Gemini 4 Neon")
+    let parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        if p.chars().all(|c| c.is_ascii_digit())
+            && i + 1 < parts.len()
+            && parts[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            out.push(format!("{}.{}", p, parts[i + 1]));
+            i += 2;
+            continue;
+        }
+        let mut chs = p.chars();
+        let cap = match chs.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chs.as_str(),
+            None => String::new(),
+        };
+        out.push(cap);
+        i += 1;
+    }
+    (out.join(" "), effort)
+}
+
+fn shorten_path_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("@[") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find(']') {
+            let inner = after[..end].trim();
+            if inner.contains('/') || inner.contains('\\') {
+                let base = inner
+                    .rsplit(['/', '\\'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(inner);
+                out.push('@');
+                out.push_str(base);
+            } else {
+                out.push_str("@[");
+                out.push_str(inner);
+                out.push(']');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("@[");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_at_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("@[") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find(']') {
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("@[");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+fn read_transcript_meta(
+    transcript_path: &Path,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let Ok(mut file) = fs::File::open(transcript_path) else {
+        return (None, None, None, None, None);
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     const MAX_TAIL: u64 = 512 * 1024;
     if len > MAX_TAIL {
         let _ = file.seek(SeekFrom::Start(len - MAX_TAIL));
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    if file.read_to_end(&mut buf).is_err() {
+        return (None, None, None, None, None);
+    }
     let text = String::from_utf8_lossy(&buf);
 
-    for line in text.lines().rev() {
+    let mut latest_model: Option<String> = None;
+    let mut latest_effort: Option<String> = None;
+    let mut latest_prompt: Option<String> = None;
+    let mut first_prose_title: Option<String> = None;
+    let mut first_fallback_title: Option<String> = None;
+    let mut latest_prompt_ts: Option<String> = None;
+
+    let mut record_user_msg = |raw_req: &str, created_at: Option<String>| {
+        let prose = strip_at_mentions(raw_req);
+        if first_prose_title.is_none() && !prose.is_empty() {
+            first_prose_title = first_line_title(&prose);
+        }
+        let shortened = shorten_path_mentions(raw_req);
+        if first_fallback_title.is_none() {
+            let clean = shortened.trim().trim_start_matches('@').trim();
+            if !clean.is_empty() {
+                first_fallback_title = first_line_title(clean);
+            }
+        }
+        latest_prompt = Some(shortened);
+        if created_at.is_some() {
+            latest_prompt_ts = created_at;
+        }
+    };
+
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -1229,19 +1603,162 @@ fn read_latest_user_prompt(transcript_path: &Path) -> Option<String> {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        let is_user = val.get("source").and_then(|v| v.as_str()) == Some("USER")
-            || val.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT");
-        if !is_user {
-            continue;
+
+        if let Some(raw_m) = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (m_clean, eff) = format_antigravity_model_slug(raw_m);
+            if !m_clean.is_empty() {
+                latest_model = Some(m_clean);
+            }
+            if eff.is_some() {
+                latest_effort = eff;
+            }
         }
+
+        let created_at = val
+            .get("created_at")
+            .or_else(|| val.get("timestamp"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
-            let c = content.trim();
-            if !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
-                return Some(c.to_string());
+            // Check <USER_SETTINGS_CHANGE> Model Selection
+            if content.contains("Model Selection") {
+                if let Some(pos) = content.rfind("Model Selection") {
+                    let tail = &content[pos + "Model Selection".len()..];
+                    let line_part = tail
+                        .trim_start_matches([':', ' ', '\t'])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split('<')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !line_part.is_empty() {
+                        let (m_clean, eff) = format_antigravity_model_slug(line_part);
+                        if !m_clean.is_empty() {
+                            latest_model = Some(m_clean);
+                        }
+                        if eff.is_some() {
+                            latest_effort = eff;
+                        }
+                    }
+                }
+            }
+
+            // Check <USER_REQUEST>...</USER_REQUEST> (appears in GENERIC / USER_EXPLICIT / USER_INPUT)
+            if let Some(req) = extract_tag_inner(content, "<USER_REQUEST>", "</USER_REQUEST>") {
+                record_user_msg(req, created_at);
+                continue;
+            }
+
+            let src = val.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let is_user = src == "USER" || src == "USER_EXPLICIT" || ty == "USER_INPUT";
+            if is_user {
+                let c = content.trim();
+                if !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
+                    record_user_msg(c, created_at);
+                }
             }
         }
     }
-    None
+
+    let chosen_title = first_prose_title.or(first_fallback_title);
+    (
+        latest_model,
+        latest_effort,
+        latest_prompt,
+        chosen_title,
+        latest_prompt_ts,
+    )
+}
+
+fn read_conversation_summary_title(conv_id: &str) -> Option<String> {
+    let trimmed_id = conv_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    let home = std::env::var("USERPROFILE").ok()?;
+    let db_path = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let title: String = conn
+        .query_row(
+            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+            rusqlite::params![trimmed_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let clean = title.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn read_first_transcript_prompt_title(transcript_path: &Path) -> Option<String> {
+    let mut file = fs::File::open(transcript_path).ok()?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(content) = val.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let req_opt = extract_tag_inner(content, "<USER_REQUEST>", "</USER_REQUEST>").or_else(|| {
+            let src = val.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let is_user = src == "USER" || src == "USER_EXPLICIT" || ty == "USER_INPUT";
+            let c = content.trim();
+            if is_user && !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
+                Some(c)
+            } else {
+                None
+            }
+        });
+        if let Some(req) = req_opt {
+            let prose = strip_at_mentions(req);
+            if !prose.is_empty() {
+                return first_line_title(&prose);
+            }
+            if fallback.is_none() {
+                let shortened = shorten_path_mentions(req);
+                let clean = shortened.trim().trim_start_matches('@').trim();
+                if !clean.is_empty() {
+                    fallback = first_line_title(clean);
+                }
+            }
+        }
+    }
+    fallback
 }
 
 fn read_brain_title(conv_dir: &Path) -> Option<String> {
@@ -2373,12 +2890,52 @@ fn query_cloud_account(
     Ok((email, plan, models, project_id))
 }
 
+fn is_hidden_or_internal_model(model_id: &str, item: &serde_json::Value, has_recommended: bool) -> bool {
+    if item.get("isInternal").and_then(|v| v.as_bool()) == Some(true)
+        || item.get("isHidden").and_then(|v| v.as_bool()) == Some(true)
+        || item.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    if has_recommended && item.get("recommended").and_then(|v| v.as_bool()) == Some(false) {
+        return true;
+    }
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.starts_with("tab_")
+        || lower.starts_with("autocomplete")
+        || lower.starts_with("inline_")
+        || lower.starts_with("embed")
+        || lower.starts_with("imagen")
+        || lower.starts_with("veo")
+        || lower.starts_with("whisper")
+        || lower.starts_with("tts")
+    {
+        return true;
+    }
+    let has_display = item
+        .get("displayName")
+        .or_else(|| item.get("label"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_display && (lower.starts_with("chat_") || lower.contains("internal")) {
+        return true;
+    }
+    false
+}
+
 fn parse_cloud_models(json: &serde_json::Value) -> Vec<AntigravityModelQuota> {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
     if let Some(obj) = json.get("models").and_then(|v| v.as_object()) {
+        let has_recommended = obj
+            .values()
+            .any(|v| v.get("recommended").and_then(|r| r.as_bool()) == Some(true));
         for (model_id, item) in obj {
+            if is_hidden_or_internal_model(model_id, item, has_recommended) {
+                continue;
+            }
             let label = item
                 .get("displayName")
                 .or_else(|| item.get("label"))
@@ -2396,7 +2953,18 @@ fn parse_cloud_models(json: &serde_json::Value) -> Vec<AntigravityModelQuota> {
             }
         }
     } else if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
+        let has_recommended = arr
+            .iter()
+            .any(|v| v.get("recommended").and_then(|r| r.as_bool()) == Some(true));
         for item in arr {
+            let model_id = item
+                .get("model")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if is_hidden_or_internal_model(model_id, item, has_recommended) {
+                continue;
+            }
             let label = item
                 .get("displayName")
                 .or_else(|| item.get("label"))
@@ -2428,7 +2996,8 @@ fn build_cloud_model_quota(
         .get("remainingFraction")
         .and_then(|v| v.as_f64())?
         .clamp(0.0, 1.0);
-    if !seen.insert(label.to_string()) {
+    let norm_key = label.trim().to_ascii_lowercase();
+    if !seen.insert(norm_key) {
         return None;
     }
     let remaining_percent = (remaining_frac * 100.0).clamp(0.0, 100.0);

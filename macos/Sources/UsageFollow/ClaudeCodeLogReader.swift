@@ -131,9 +131,52 @@ enum ClaudeCodeLogReader {
         }
     }
 
-    private static func extractEffort(rawField: String?, modelName: String) -> String {
-        if let r = rawField?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
-            return r.prefix(1).uppercased() + r.dropFirst().lowercased()
+    private static func normalizeEffort(_ raw: String?) -> String? {
+        guard let r = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return nil }
+        switch r.lowercased() {
+        case "xhigh", "extra_high", "extra-high", "extra high": return "Extra High"
+        case "max": return "Max"
+        case "high": return "High"
+        case "medium", "med": return "Medium"
+        case "low": return "Low"
+        case "minimal", "min": return "Minimal"
+        case "extended", "extended_thinking", "extended thinking", "thinking": return "Extended Thinking"
+        case "standard", "normal", "default": return "Standard"
+        case "auto": return "Auto"
+        default: return r.prefix(1).uppercased() + r.dropFirst().lowercased()
+        }
+    }
+
+    static func readSettingsEffort() -> String? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude/settings.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let e = normalizeEffort(obj["effortLevel"] as? String ?? obj["effort"] as? String) {
+            return e
+        }
+        if let ms = obj["modelSettings"] as? [String: Any] {
+            if let e = normalizeEffort(ms["effortLevel"] as? String ?? ms["effort"] as? String) {
+                return e
+            }
+            for (_, v) in ms {
+                if let sub = v as? [String: Any],
+                   let e = normalizeEffort(sub["effortLevel"] as? String ?? sub["effort"] as? String) {
+                    return e
+                }
+            }
+        }
+        if (obj["alwaysThinkingEnabled"] as? Bool) == true {
+            return "Extended Thinking"
+        }
+        return nil
+    }
+
+    private static func extractEffort(rawField: String?, modelName: String, hasThinkingBlock: Bool = false) -> String {
+        if let norm = normalizeEffort(rawField), norm != "Auto" {
+            return norm
         }
         let tokens = modelName.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -144,9 +187,10 @@ enum ClaudeCodeLogReader {
         if tokens.contains("medium") || tokens.contains("med") { return "Medium" }
         if tokens.contains("low") { return "Low" }
         if tokens.contains("minimal") { return "Minimal" }
-        if tokens.contains("thinking") { return "Thinking" }
+        if tokens.contains("thinking") { return "Extended Thinking" }
         if tokens.contains("fast") || tokens.contains("flash") { return "Fast" }
-        return "Auto"
+        if hasThinkingBlock { return "Extended Thinking" }
+        return readSettingsEffort() ?? "Standard"
     }
 
     private static func int64Val(_ v: Any?) -> Int64 {
@@ -237,10 +281,15 @@ enum ClaudeCodeLogReader {
                 let rawModel = (msg["model"] as? String) ?? "Claude Code"
                 let model = formatClaudeModel(rawModel)
                 let outCfg = msg["output_config"] as? [String: Any]
-                let rawEffort = (obj["effort"] as? String)
-                    ?? (obj["perTurnEffort"] as? String)
+                let thinkMeta = obj["thinkingMetadata"] as? [String: Any]
+                let rawEffort = (obj["perTurnEffort"] as? String)
+                    ?? (obj["effort"] as? String)
+                    ?? (obj["effortLevel"] as? String)
+                    ?? (thinkMeta?["level"] as? String)
                     ?? (outCfg?["effort"] as? String)
-                let effort = extractEffort(rawField: rawEffort, modelName: rawModel)
+                let msgBlocks = msg["content"] as? [[String: Any]] ?? []
+                let hasThinking = msgBlocks.contains { ($0["type"] as? String) == "thinking" }
+                let effort = extractEffort(rawField: rawEffort, modelName: rawModel, hasThinkingBlock: hasThinking)
 
                 let cwd = (obj["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let gitBranch = (obj["gitBranch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -482,10 +531,15 @@ enum ClaudeCodeLogReader {
                 guard !rawModel.isEmpty else { return }
                 let model = formatClaudeModel(rawModel)
                 let outCfg = msg["output_config"] as? [String: Any]
-                let rawEffort = (obj["effort"] as? String)
-                    ?? (obj["perTurnEffort"] as? String)
+                let thinkMeta = obj["thinkingMetadata"] as? [String: Any]
+                let rawEffort = (obj["perTurnEffort"] as? String)
+                    ?? (obj["effort"] as? String)
+                    ?? (obj["effortLevel"] as? String)
+                    ?? (thinkMeta?["level"] as? String)
                     ?? (outCfg?["effort"] as? String)
-                let effort = extractEffort(rawField: rawEffort, modelName: rawModel)
+                let msgBlocks = msg["content"] as? [[String: Any]] ?? []
+                let hasThinking = msgBlocks.contains { ($0["type"] as? String) == "thinking" }
+                let effort = extractEffort(rawField: rawEffort, modelName: rawModel, hasThinkingBlock: hasThinking)
                 let folderName = lastCwd.map { URL(fileURLWithPath: $0).lastPathComponent }
                 let title = sessionTitle ?? folderName ?? "Phiên \(String(sessionId.prefix(8)))"
 

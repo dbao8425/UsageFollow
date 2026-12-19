@@ -308,7 +308,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.5 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.7.6 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 
@@ -2138,15 +2138,35 @@ impl MainWindow {
 
         let agy_models = agy_opt.map(|a| a.models.as_slice()).unwrap_or(&[]);
         if !agy_models.is_empty() {
-            for m in agy_models {
-                let title = if m.effort.is_empty() {
-                    m.label.clone()
-                } else {
-                    format!("{} · Effort: {}", m.label, m.effort)
-                };
-                items.push(metric_row(&title, m.used_percent, &m.reset_text));
+            if agy_groups.is_empty() {
+                for m in agy_models {
+                    let title = if m.effort.is_empty() {
+                        m.label.clone()
+                    } else {
+                        format!("{} · Effort: {}", m.label, m.effort)
+                    };
+                    items.push(metric_row(&title, m.used_percent, &m.reset_text));
+                }
+            } else {
+                let mut model_rows: Vec<View> = Vec::new();
+                for m in agy_models {
+                    let title = if m.effort.is_empty() {
+                        m.label.clone()
+                    } else {
+                        format!("{} · Effort: {}", m.label, m.effort)
+                    };
+                    model_rows.push(metric_row(&title, m.used_percent, &m.reset_text));
+                }
+                items.push(
+                    Expander::new()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .is_expanded(false)
+                        .header(&format!("Chi tiết theo model ({})", agy_models.len()))
+                        .content(StackPanel::new().spacing(8.0).children(model_rows))
+                        .into(),
+                );
             }
-        } else if agy_opt.and_then(|a| a.error.as_ref()).is_none() {
+        } else if agy_groups.is_empty() && agy_opt.and_then(|a| a.error.as_ref()).is_none() {
             items.push(
                 TextBlock::new()
                     .text(if self.busy_agy || agy_loading {

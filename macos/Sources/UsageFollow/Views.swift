@@ -400,6 +400,7 @@ struct PopoverView: View {
     @State private var agyCloudLabelInput = ""
     @State private var agyCloudTokenInput = ""
     @State private var showManualAgy = false
+    @State private var showAgyModelDetails = false
     @State private var agyPortInput = ""
     @State private var agyTokenInput = ""
 
@@ -1221,13 +1222,32 @@ struct PopoverView: View {
             }
 
             let list = compact ? Array(agyService.models.prefix(3)) : agyService.models
-            ForEach(list) { m in
-                MetricBarRow(
-                    title: m.label,
-                    percent: m.usedPercent,
-                    resetLabel: resetText(m.resetDate),
-                    badge: compact ? nil : m.effort
-                )
+            if !list.isEmpty {
+                if !agyService.quotaGroups.isEmpty && !compact {
+                    DisclosureGroup("Chi tiết theo model (\(agyService.models.count))", isExpanded: $showAgyModelDetails) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(agyService.models) { m in
+                                MetricBarRow(
+                                    title: m.label,
+                                    percent: m.usedPercent,
+                                    resetLabel: resetText(m.resetDate),
+                                    badge: m.effort
+                                )
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.semibold))
+                } else {
+                    ForEach(list) { m in
+                        MetricBarRow(
+                            title: m.label,
+                            percent: m.usedPercent,
+                            resetLabel: resetText(m.resetDate),
+                            badge: compact ? nil : m.effort
+                        )
+                    }
+                }
             }
 
             if agyService.quotaGroups.isEmpty,

@@ -608,13 +608,29 @@ final class UsageService: ObservableObject {
                 ?? fallbackModelRaw
 
             let settings = detail["settings"] as? [String: Any]
+            let rawEffort = (settings?["effort_level"] as? String)
+                ?? (settings?["effort"] as? String)
+                ?? (settings?["reasoning_effort"] as? String)
+                ?? (lastAssistant?["effort"] as? String)
+                ?? (lastAssistant?["effort_level"] as? String)
+                ?? (lastAssistant?["reasoning_effort"] as? String)
+                ?? (lastHuman?["effort"] as? String)
+                ?? (detail["effort"] as? String)
+
             let paprika = (settings?["paprika_mode"] as? String)?.lowercased() == "extended"
             let extendedFlag = (settings?["enabled_extended_thinking"] as? Bool)
                 ?? (settings?["extended_thinking"] as? Bool)
                 ?? (settings?["thinking"] as? Bool)
                 ?? false
             let hasThinkingBlock = Self.hasThinkingContent(lastAssistant)
-            let effort = (paprika || extendedFlag || hasThinkingBlock) ? "Extended Thinking" : "Standard"
+            let effort: String
+            if let norm = Self.normalizeClaudeEffort(rawEffort) {
+                effort = norm
+            } else if paprika || extendedFlag || hasThinkingBlock {
+                effort = "Extended Thinking"
+            } else {
+                effort = "Standard"
+            }
 
             let msgUpdatedAt = Self.parseISO8601((lastAssistant?["updated_at"] as? String) ?? (lastHuman?["updated_at"] as? String))
             return ConversationSnapshot(
@@ -657,6 +673,21 @@ final class UsageService: ObservableObject {
     private static func hasThinkingContent(_ msg: [String: Any]?) -> Bool {
         guard let blocks = msg?["content"] as? [[String: Any]] else { return false }
         return blocks.contains { ($0["type"] as? String) == "thinking" }
+    }
+
+    private static func normalizeClaudeEffort(_ raw: String?) -> String? {
+        guard let r = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return nil }
+        switch r.lowercased() {
+        case "xhigh", "extra_high", "extra-high", "extra high": return "Extra High"
+        case "max": return "Max"
+        case "high": return "High"
+        case "medium", "med": return "Medium"
+        case "low": return "Low"
+        case "minimal", "min": return "Minimal"
+        case "extended", "extended_thinking", "extended thinking", "thinking": return "Extended Thinking"
+        case "standard", "normal", "default": return "Standard"
+        default: return r.prefix(1).uppercased() + r.dropFirst().lowercased()
+        }
     }
 
     nonisolated static func formatClaudeModel(_ raw: String?) -> String {
