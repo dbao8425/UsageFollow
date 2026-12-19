@@ -2157,11 +2157,12 @@ impl MainWindow {
                     };
                     model_rows.push(metric_row(&title, m.used_percent, &m.reset_text));
                 }
+                let header_label = format!("Chi tiết theo model ({})", agy_models.len());
                 items.push(
                     Expander::new()
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .is_expanded(false)
-                        .header(&format!("Chi tiết theo model ({})", agy_models.len()))
+                        .header(header_label.as_str())
                         .content(StackPanel::new().spacing(8.0).children(model_rows))
                         .into(),
                 );
