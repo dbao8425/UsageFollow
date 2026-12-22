@@ -1,4 +1,4 @@
-//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.6.
+//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.8.0.
 //! Receives automatic events from the Companion Browser Extension (Gemini Web / Claude Web / ChatGPT Web),
 //! runtime endpoint bridges from Antigravity 2.0 hooks, and toast ack callbacks (`/api/ack`).
 
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::aistudio_service::AiStudioService;
 use crate::antigravity_service::AntigravityService;
 use crate::chatgpt_service::ChatGptService;
 use crate::db::UsageDatabase;
@@ -62,11 +63,12 @@ struct AckPayload {
 }
 
 pub fn start(
-    _db: Arc<Mutex<UsageDatabase>>,
+    db: Arc<Mutex<UsageDatabase>>,
     claude_svc: UsageService,
     gemini_svc: GeminiService,
     agy_svc: AntigravityService,
     chatgpt_svc: ChatGptService,
+    aistudio_svc: AiStudioService,
     notify_svc: NotificationService,
 ) {
     if SERVER_STARTED.swap(true, Ordering::SeqCst) {
@@ -86,8 +88,10 @@ pub fn start(
                             let g = gemini_svc.clone();
                             let a = agy_svc.clone();
                             let cg = chatgpt_svc.clone();
+                            let ais = aistudio_svc.clone();
                             let n = notify_svc.clone();
-                            thread::spawn(move || handle_client(stream, c, g, a, cg, n));
+                            let d = Arc::clone(&db);
+                            thread::spawn(move || handle_client(stream, d, c, g, a, cg, ais, n));
                         }
                         Err(e) => {
                             consecutive_errs += 1;
@@ -114,10 +118,12 @@ pub fn start(
 
 fn handle_client(
     mut stream: TcpStream,
+    db: Arc<Mutex<UsageDatabase>>,
     claude_svc: UsageService,
     gemini_svc: GeminiService,
     agy_svc: AntigravityService,
     chatgpt_svc: ChatGptService,
+    aistudio_svc: AiStudioService,
     notify_svc: NotificationService,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -160,7 +166,7 @@ fn handle_client(
             &mut stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","app":"UsageFollow","version":"2.7.6","extension_version":"2.7.6"}"#,
+            r#"{"status":"ok","app":"UsageFollow","version":"2.8.0","extension_version":"2.8.0"}"#,
         );
         return;
     }
@@ -249,6 +255,80 @@ fn handle_client(
                 payload.prompt_content.as_deref(),
                 payload.surface.as_deref(),
             );
+        } else if provider.eq_ignore_ascii_case("AI Studio") {
+            aistudio_svc.ingest_web_event(
+                payload.account_email.as_deref(),
+                payload.model.as_deref(),
+                payload.effort.as_deref(),
+                payload.scope.as_deref(),
+                payload.conversation_id.as_deref(),
+                payload.conversation_title.as_deref(),
+                payload.prompt_content.as_deref(),
+                payload.surface.as_deref(),
+                payload.five_hour_percent,
+                payload.prompt_count_5h.map(|v| v as i64),
+                payload.prompt_count_7d.map(|v| v as i64),
+            );
+        } else if matches!(
+            provider.to_ascii_lowercase().as_str(),
+            "perplexity" | "grok" | "poe" | "deepseek" | "qwen"
+        ) {
+            let canon = match provider.to_ascii_lowercase().as_str() {
+                "perplexity" => "Perplexity",
+                "grok" => "Grok",
+                "poe" => "Poe",
+                "deepseek" => "DeepSeek",
+                _ => "Qwen",
+            };
+            if let Ok(d) = db.lock() {
+                if let (Some(cid), Some(t)) = (
+                    payload.conversation_id.as_deref(),
+                    payload.conversation_title.as_deref(),
+                ) {
+                    if !cid.trim().is_empty()
+                        && !t.trim().is_empty()
+                        && Some(t) != payload.prompt_content.as_deref()
+                    {
+                        d.sync_conversation_title(cid, t);
+                    }
+                }
+                let cnt = d.count_provider_events(canon, 5);
+                let new_p = if payload.limit_hit.unwrap_or(false) {
+                    100.0
+                } else {
+                    payload
+                        .five_hour_percent
+                        .unwrap_or_else(|| ((cnt + 1) as f64 * 4.0).min(95.0))
+                };
+                let old_p = (new_p - 4.0).max(0.0);
+                d.record_event_allow_zero(crate::db::NewUsageEvent {
+                    provider: canon.to_string(),
+                    account_id: format!("{}:web", canon.to_ascii_lowercase()),
+                    account_label: format!("{canon} Web"),
+                    model: payload
+                        .model
+                        .as_deref()
+                        .unwrap_or(canon)
+                        .to_string(),
+                    effort: payload.effort.as_deref().unwrap_or("Standard").to_string(),
+                    scope: payload
+                        .scope
+                        .as_deref()
+                        .unwrap_or(&format!("{canon} Web"))
+                        .to_string(),
+                    conversation_id: payload.conversation_id.clone(),
+                    conversation_title: payload.conversation_title.clone(),
+                    prompt_content: payload.prompt_content.clone().or(payload.limit_message.clone()),
+                    surface: payload
+                        .surface
+                        .as_deref()
+                        .unwrap_or(&format!("Web ({canon})"))
+                        .to_string(),
+                    old_percent: old_p,
+                    new_percent: new_p,
+                    resets_at: None,
+                });
+            }
         } else if provider.eq_ignore_ascii_case("ChatGPT") {
             chatgpt_svc.ingest_web_prompt(
                 payload.model.as_deref(),

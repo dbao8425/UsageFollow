@@ -4,6 +4,28 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.8.0] - 2026-12-22
+
+### Added
+- **Giao diện macOS 26 Control Center Liquid Glass không viền (`ControlCenterPanel.swift`)**:
+  - Thay `NSPopover` bằng `NSPanel` trong suốt không viền với lưới 4 cột chuẩn từng pixel theo đơn vị ô tròn (`68×68` / `146×68` / `146×146`), 2 vòng đồng tâm quanh logo (vòng trong **5h/RPD** nhạt hơn, vòng ngoài **1 tuần** đậm hơn), phóng mượt từ từng thẻ (`matchedGeometryEffect`), và chế độ **`Edit Controls`** hỗ trợ ẩn/hiện (`−`/`+`), kéo-thả sắp xếp vị trí và kéo cung góc resize real-time.
+- **Theo dõi thêm 5 AI nền Web qua Extension (`content_web_ai.js` + `WebAiService.swift` + Windows `ingest_server.rs`)**:
+  - Hỗ trợ **Perplexity**, **Grok**, **Poe**, **DeepSeek**, **Qwen** (tự bắt prompt, tên cuộc trò chuyện, model, điểm/hạn mức hiển thị & cảnh báo chạm limit; bật nhanh bằng nút `+` trong `Edit Controls`).
+- **Theo dõi riêng Google AI Studio (macOS, Windows & Extension v2.8.0)**:
+  - **Web Extension (`content_aistudio.js`)**: tự động bắt prompt, tên cuộc trò chuyện, model và bảng Rate Limits / Usage trên `aistudio.google.com` về provider độc lập **`AI Studio`**.
+  - **Google Cloud Monitoring OAuth (`AiStudioService.swift` / `aistudio_service.rs`)**: kết nối Google Cloud OAuth, tự phát hiện GCP Project (`gen-lang-client-*`) và truy vấn metric `serviceruntime.googleapis.com/api/request_count` (`generativelanguage.googleapis.com`) để theo dõi **RPD / RPM / lỗi 429** của API Key độc lập với Antigravity.
+  - Thêm tab riêng **`AI Studio`** trên thanh điều hướng và bộ lọc **`AI Studio`** trong tab Lịch sử trên cả macOS và Windows.
+- **Nhận diện plugin Claude trong Microsoft Office (macOS & Windows)**:
+  - `SurfaceDetector` tự động gắn nhãn nguồn `MS Word (Claude)`, `MS Excel (Claude)`, `MS PowerPoint (Claude)`, `MS Outlook (Claude)` khi quota Claude thay đổi trong lúc làm việc với bộ ứng dụng Office.
+
+### Fixed
+- **Đồng bộ tên cuộc trò chuyện khi đổi tên & Backfill DB (macOS & Windows)**:
+  - Ưu tiên đọc tiêu đề người dùng chỉnh sửa từ `~/.gemini/antigravity/annotations/<conv_id>.pbtxt` trước `conversation_summaries.db`, không còn để cache `lastHookTitle` đè tên mới trong 5 phút.
+  - Thêm `syncConversationTitle` (`UPDATE usage_events`) để tự động cập nhật lại tên mới cho toàn bộ dòng cũ cùng `conversation_id` (và tự backfill các dòng cũ bị dính tên tạm/prompt như `'1'` khi khởi động app).
+  - Chỉ đọc `<USER_REQUEST>` từ các bước `type == "USER_INPUT"` / `source in (USER, USER_EXPLICIT)` trong `transcript.jsonl`, tránh bắt nhầm nội dung tool output chứa thẻ `<USER_REQUEST>`.
+
+---
+
 ## [2.7.6] - 2026-12-19
 
 ### Added

@@ -1,8 +1,8 @@
-; Inno Setup Script for Usage Follow v2.7.6 (Windows - Native WinUI 3)
+; Inno Setup Script for Usage Follow v2.8.0 (Windows - Native WinUI 3)
 ; Creates a clean installer with desktop icon, Start Menu shortcuts, and autostart support.
 
 #define MyAppName "Usage Follow"
-#define MyAppVersion "2.7.6"
+#define MyAppVersion "2.8.0"
 #define MyAppPublisher "UsageFollow"
 #define MyAppExeName "UsageFollow.exe"
 
@@ -14,7 +14,7 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\UsageFollow
 DefaultGroupName={#MyAppName}
 OutputDir=dist
-OutputBaseFilename=UsageFollow_Setup_v2.7.6
+OutputBaseFilename=UsageFollow_Setup_v2.8.0
 SetupIconFile=app_icon.ico
 Compression=lzma2/ultra
 SolidCompression=yes

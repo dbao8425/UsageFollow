@@ -578,6 +578,35 @@ final class UsageDatabase: ObservableObject {
         return ok
     }
 
+    /// Updates `conversation_title` for all existing rows sharing `conversationId` when
+    /// a user renames a conversation or an authoritative title becomes available.
+    @discardableResult
+    func syncConversationTitle(conversationId: String?, title: String?) -> Int {
+        guard let db,
+              let cid = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty,
+              let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty else {
+            return 0
+        }
+        let cleanTitle = truncate(rawTitle, maxChars: 140)
+        let sql = """
+        UPDATE usage_events
+        SET conversation_title = ?1
+        WHERE conversation_id = ?2
+          AND COALESCE(conversation_title, '') != ?1
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, cleanTitle)
+        bindText(stmt, 2, cid)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return 0 }
+        let changed = Int(sqlite3_changes(db))
+        if changed > 0 {
+            events = queryEvents(provider: nil, accountId: nil, limit: 300)
+        }
+        return changed
+    }
+
     func queryEvents(provider: String? = nil, accountId: String? = nil, deviceId: String? = nil, limit: Int = 200) -> [UsageEvent] {
         guard let db else { return [] }
         var clauses: [String] = []

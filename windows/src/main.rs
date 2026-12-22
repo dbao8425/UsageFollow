@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agy_oauth;
+mod aistudio_service;
 mod antigravity_service;
 mod browser_import;
 mod chatgpt_service;
@@ -34,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, MSG, WM_POWERBROADCAST, WNDCLASSW,
 };
 
+use crate::aistudio_service::AiStudioService;
 use crate::antigravity_service::AntigravityService;
 use crate::chatgpt_service::ChatGptService;
 use crate::db::UsageDatabase;
@@ -185,6 +187,7 @@ fn main() {
     let claude_svc = UsageService::new(Arc::clone(&db));
     let agy_svc = AntigravityService::new(Arc::clone(&db));
     let gemini_svc = GeminiService::new(Arc::clone(&db));
+    let aistudio_svc = AiStudioService::new(Arc::clone(&db));
     let chatgpt_svc = ChatGptService::new(Arc::clone(&db));
     let updater_svc = UpdaterService::new(Arc::clone(&db));
     let sync_svc = SyncService::new(Arc::clone(&db));
@@ -196,6 +199,7 @@ fn main() {
         gemini_svc.clone(),
         agy_svc.clone(),
         chatgpt_svc.clone(),
+        aistudio_svc.clone(),
         notify_svc.clone(),
     );
 
@@ -215,12 +219,14 @@ fn main() {
         let c = claude_svc.clone();
         let a = agy_svc.clone();
         let g = gemini_svc.clone();
+        let ais = aistudio_svc.clone();
         let cg = chatgpt_svc.clone();
         let n = notify_svc.clone();
         thread::spawn(move || loop {
             c.refresh_blocking();
             a.refresh_blocking();
             g.refresh_blocking();
+            ais.refresh_blocking();
             cg.refresh_background_if_due();
             n.evaluate_all(&c, &a, &g, &cg);
             thread::sleep(Duration::from_secs(60));
@@ -231,6 +237,7 @@ fn main() {
         claude_svc,
         agy_svc,
         gemini_svc,
+        aistudio_svc,
         chatgpt_svc,
         updater_svc,
         sync_svc,

@@ -24,19 +24,21 @@ private struct TickerEvent {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     let db = UsageDatabase.shared
     lazy var claudeService = UsageService(db: db)
     lazy var agyService = AntigravityService(db: db)
     lazy var geminiService = GeminiService(db: db)
+    lazy var aiStudioService = AiStudioService(db: db)
     lazy var chatgptService = ChatGptService(db: db)
+    lazy var webAiService = WebAiService(db: db)
     lazy var updaterService = UpdaterService(db: db)
     lazy var syncService = SyncService(db: db)
     lazy var notificationService = NotificationService(db: db)
     let ingestServer = IngestServer()
 
     var item: NSStatusItem!
-    let popover = NSPopover()
+    let controlCenter = ControlCenterPanelController()
     var cancel = Set<AnyCancellable>()
 
     private var lastSnapshots: [String: ProviderUsageSnapshot] = [:]
@@ -44,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var iconCache: [TickerProvider: NSImage] = [:]
 
     lazy var login = LoginWindowController { [weak self] key in
-        self?.popover.performClose(nil)
+        self?.controlCenter.close()
         self?.claudeService.addAccount(label: "Claude Web", rawKey: key)
     }
 
@@ -80,36 +82,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         claudeService.refresh()
         agyService.refresh()
         geminiService.refresh()
+        aiStudioService.refresh()
         chatgptService.refresh()
+        webAiService.refresh()
         syncService.start()
         if !ingestServer.isListening { ingestServer.restart() }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         DiagLog.log("launch v\(UpdaterService.currentVersion)")
+        SurfaceDetector.startTracking()
         preventSystemTermination()
         observeSleepWake()
         installMainMenu()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentSize = NSSize(width: 440, height: 580)
-        popover.contentViewController = NSHostingController(
-            rootView: PopoverView(
+        controlCenter.onVisibilityChanged = { [weak self] visible in
+            self?.syncService.setPopoverVisible(visible)
+        }
+        controlCenter.setRootView(
+            ControlCenterRootView(
                 claudeService: claudeService,
                 agyService: agyService,
                 geminiService: geminiService,
+                aiStudioService: aiStudioService,
                 chatgptService: chatgptService,
+                webAiService: webAiService,
                 ingestServer: ingestServer,
                 updaterService: updaterService,
                 syncService: syncService,
                 notificationService: notificationService,
                 db: db,
                 onLogin: { [weak self] in
-                    self?.popover.performClose(nil)
+                    self?.controlCenter.close()
                     self?.login.show()
+                },
+                onClosePanel: { [weak self] in
+                    self?.controlCenter.close()
                 }
             )
         )
@@ -133,11 +143,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             claudeService: claudeService,
             geminiService: geminiService,
             agyService: agyService,
-            chatgptService: chatgptService
+            chatgptService: chatgptService,
+            aiStudioService: aiStudioService,
+            webAiService: webAiService
         )
         claudeService.start()
         agyService.start()
         geminiService.refresh()
+        aiStudioService.start()
         chatgptService.start()
         updaterService.start()
         syncService.start()
@@ -197,12 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc func toggle() {
         guard let b = item.button else { return }
-        if popover.isShown { popover.performClose(nil) }
-        else {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
-        }
+        controlCenter.toggle(relativeTo: b)
     }
 
     // MARK: - Idle Stopwatch & 5-Second 3-Step Menu Bar Ticker

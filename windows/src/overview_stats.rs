@@ -13,7 +13,16 @@ pub const ICON_CLAUDE: &[u8] = include_bytes!("../../macos/Resources/ProviderIco
 pub const ICON_ANTIGRAVITY: &[u8] =
     include_bytes!("../../macos/Resources/ProviderIcons/antigravity.png");
 pub const ICON_GEMINI: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/gemini.png");
+pub const ICON_AISTUDIO: &[u8] =
+    include_bytes!("../../macos/Resources/ProviderIcons/aistudio.png");
 pub const ICON_CHATGPT: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/chatgpt.png");
+pub const ICON_PERPLEXITY: &[u8] =
+    include_bytes!("../../macos/Resources/ProviderIcons/perplexity.png");
+pub const ICON_GROK: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/grok.png");
+pub const ICON_POE: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/poe.png");
+pub const ICON_DEEPSEEK: &[u8] =
+    include_bytes!("../../macos/Resources/ProviderIcons/deepseek.png");
+pub const ICON_QWEN: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/qwen.png");
 
 static CHATGPT_ICON_URI: OnceLock<Option<String>> = OnceLock::new();
 
@@ -44,7 +53,13 @@ pub fn provider_icon_bytes(provider: &str) -> Option<&'static [u8]> {
         "Claude" => Some(ICON_CLAUDE),
         "Antigravity" => Some(ICON_ANTIGRAVITY),
         "Gemini" => Some(ICON_GEMINI),
+        "AI Studio" => Some(ICON_AISTUDIO),
         "ChatGPT" => Some(ICON_CHATGPT),
+        "Perplexity" => Some(ICON_PERPLEXITY),
+        "Grok" => Some(ICON_GROK),
+        "Poe" => Some(ICON_POE),
+        "DeepSeek" => Some(ICON_DEEPSEEK),
+        "Qwen" => Some(ICON_QWEN),
         _ => None,
     }
 }

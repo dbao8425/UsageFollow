@@ -68,6 +68,19 @@ pub fn detect_surface(provider: &str) -> String {
         if proc_lower.contains("claude") {
             return "Desktop App (Claude)".to_string();
         }
+        let office_suffix = if provider == "Claude" { " (Claude)" } else { "" };
+        if proc_lower.contains("winword") {
+            return format!("MS Word{office_suffix}");
+        }
+        if proc_lower.contains("excel") {
+            return format!("MS Excel{office_suffix}");
+        }
+        if proc_lower.contains("powerpnt") {
+            return format!("MS PowerPoint{office_suffix}");
+        }
+        if proc_lower.contains("outlook") || proc_lower == "olk.exe" || proc_lower == "olk" {
+            return format!("MS Outlook{office_suffix}");
+        }
         if proc_lower.contains("antigravity") || proc_lower.contains("agy") {
             return "Desktop App (Antigravity)".to_string();
         }
@@ -119,6 +132,7 @@ fn default_surface(provider: &str) -> String {
         "Claude" => "Claude (Web/Desktop)".to_string(),
         "Antigravity" => "Antigravity IDE/App".to_string(),
         "Gemini" => "Gemini (Web/API)".to_string(),
+        "AI Studio" => "Google AI Studio (Web/API)".to_string(),
         _ => "Unknown".to_string(),
     }
 }

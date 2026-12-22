@@ -108,6 +108,9 @@ final class ChatGptService: ObservableObject {
         let acctId = "chatgpt:\(email?.lowercased() ?? "default")"
         let acctLabel = email ?? "ChatGPT"
         let currentPct = windows.first?.usedPercent ?? 0
+        if let cid = conversationId, let t = conversationTitle, !t.isEmpty, t != promptContent {
+            db.syncConversationTitle(conversationId: cid, title: t)
+        }
         _ = db.recordEvent(NewUsageEvent(
             provider: "ChatGPT",
             accountId: acctId,

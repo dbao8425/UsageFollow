@@ -117,6 +117,7 @@ final class AntigravityService: ObservableObject {
             self.runtimeAddr = Keychain.get("agyRuntimeAddr")
             self.runtimeToken = Keychain.get("agyRuntimeToken")
         }
+        self.backfillConversationTitlesFromDisk()
     }
 
     func setRuntimeEndpoint(address: String, csrfToken: String) {
@@ -258,6 +259,26 @@ final class AntigravityService: ObservableObject {
                     return m.group(0)
                 return re.sub(r"@\\[([^\\]]+)\\]", repl, text)
 
+            def lookup_annotation_title(cid):
+                if not cid:
+                    return None
+                p = os.path.expanduser(f"~/.gemini/antigravity/annotations/{cid}.pbtxt")
+                if not os.path.isfile(p):
+                    return None
+                try:
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read(8192)
+                    m = re.search(r'(?:^|\\s)title\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"', txt)
+                    if m:
+                        raw = m.group(1)
+                        val = bytes(raw, "utf-8").decode("unicode_escape").encode("latin1").decode("utf-8", errors="ignore") if "\\\\" in raw else raw
+                        val = val.strip()
+                        if val:
+                            return val
+                except Exception:
+                    pass
+                return None
+
             def lookup_summary_title(cid):
                 if not cid:
                     return None
@@ -275,8 +296,10 @@ final class AntigravityService: ObservableObject {
                     pass
                 return None
 
-            if not conv_title and conv_id:
-                conv_title = lookup_summary_title(conv_id)
+            if conv_id:
+                auth_title = lookup_annotation_title(conv_id) or lookup_summary_title(conv_id)
+                if auth_title:
+                    conv_title = auth_title
 
             if tpath and os.path.isfile(tpath):
                 try:
@@ -290,6 +313,10 @@ final class AntigravityService: ObservableObject {
                             if "<USER_REQUEST>" in line and not first_user_req:
                                 try:
                                     o0 = json.loads(line)
+                                    t0 = (o0.get("type") or "").upper()
+                                    s0 = (o0.get("source") or o0.get("role") or "").upper()
+                                    if t0 and t0 != "USER_INPUT" and s0 not in ("USER", "USER_EXPLICIT", "HUMAN"):
+                                        continue
                                     c0 = o0.get("content") or ""
                                     m0 = re.search(r"<USER_REQUEST>\\s*(.*?)\\s*</USER_REQUEST>", c0, re.S)
                                     if m0 and m0.group(1).strip():
@@ -344,12 +371,15 @@ final class AntigravityService: ObservableObject {
                                     break
                         if not prompt:
                             c = obj.get("content") or obj.get("text") or obj.get("prompt")
-                            if isinstance(c, str) and "<USER_REQUEST>" in c:
+                            obj_type = (obj.get("type") or "").upper()
+                            obj_src = (obj.get("source") or obj.get("role") or "").upper()
+                            is_user_step = (obj_type == "USER_INPUT") or (obj_src in ("USER", "USER_EXPLICIT", "HUMAN"))
+                            if is_user_step and isinstance(c, str) and "<USER_REQUEST>" in c:
                                 m = re.search(r"<USER_REQUEST>\\s*(.*?)\\s*</USER_REQUEST>", c, re.S)
                                 if m and m.group(1).strip():
                                     prompt = shorten_path_mentions(m.group(1).strip())
-                            elif (obj.get("role") or obj.get("type") or "").lower() in ("user", "human"):
-                                if isinstance(c, str) and c.strip():
+                            elif is_user_step:
+                                if isinstance(c, str) and c.strip() and not c.strip().startswith("The following is a <SYSTEM_MESSAGE>"):
                                     prompt = shorten_path_mentions(c.strip())
                         if raw_model and prompt and (conv_title or first_user_req):
                             break
@@ -453,7 +483,12 @@ final class AntigravityService: ObservableObject {
         let scopeClean = scope?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Stop"
         let convId = (conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? brainFallback?.conversationId
-        let convTitle = (conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        let authoritativeTitle = convId.flatMap { Self.lookupAuthoritativeTitle(conversationId: $0) }
+        if let cid = convId, let authTitle = authoritativeTitle {
+            db.syncConversationTitle(conversationId: cid, title: authTitle)
+        }
+        let convTitle = authoritativeTitle
+            ?? (conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? brainFallback?.title
         let prompt = (promptContent?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? brainFallback?.prompt
@@ -863,7 +898,12 @@ final class AntigravityService: ObservableObject {
                     let brainMeta = hasAnyDelta ? Self.readLatestBrainMetadata() : nil
                     let freshHook = self.lastHookAt.map { Date().timeIntervalSince($0) < 300 } ?? false
                     let resolvedConvId = (freshHook ? self.lastHookConvId : nil) ?? brainMeta?.conversationId
-                    let resolvedTitle = (freshHook ? self.lastHookTitle : nil) ?? brainMeta?.title
+                    let authoritativeTitle = resolvedConvId.flatMap { Self.lookupAuthoritativeTitle(conversationId: $0) }
+                    if let cid = resolvedConvId, let authTitle = authoritativeTitle {
+                        self.lastHookTitle = authTitle
+                        self.db.syncConversationTitle(conversationId: cid, title: authTitle)
+                    }
+                    let resolvedTitle = authoritativeTitle ?? (freshHook ? self.lastHookTitle : nil) ?? brainMeta?.title
                     let resolvedPrompt = (freshHook ? self.lastHookPrompt : nil) ?? brainMeta?.prompt
                     let resolvedModel = (freshHook ? self.lastHookModel : nil) ?? brainMeta?.model
                     let resolvedEffort = (freshHook ? self.lastHookEffort : nil) ?? brainMeta?.effort
@@ -1701,6 +1741,107 @@ final class AntigravityService: ObservableObject {
         return base.isEmpty ? nil : base
     }
 
+    /// Reads user-edited conversation title from `~/.gemini/antigravity/annotations/<convId>.pbtxt`.
+    /// Antigravity writes renamed titles here immediately (before/independently of SQLite WAL checkpoint).
+    nonisolated static func lookupAnnotationTitle(conversationId: String) -> String? {
+        let cid = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty else { return nil }
+        let fileURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity/annotations/\(cid).pbtxt")
+        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8), !raw.isEmpty else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: #"(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)""#) else { return nil }
+        let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        guard let match = regex.firstMatch(in: raw, range: nsRange),
+              let valRange = Range(match.range(at: 1), in: raw) else { return nil }
+        let decoded = unescapeProtoTextString(String(raw[valRange])).trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    private nonisolated static func unescapeProtoTextString(_ s: String) -> String {
+        guard s.contains("\\") else { return s }
+        var bytes: [UInt8] = []
+        let utf8 = Array(s.utf8)
+        var i = 0
+        while i < utf8.count {
+            if utf8[i] == 0x5C, i + 1 < utf8.count { // '\'
+                let next = utf8[i + 1]
+                switch next {
+                case 0x22: bytes.append(0x22); i += 2 // \"
+                case 0x5C: bytes.append(0x5C); i += 2 // \\
+                case 0x6E: bytes.append(0x0A); i += 2 // \n
+                case 0x72: bytes.append(0x0D); i += 2 // \r
+                case 0x74: bytes.append(0x09); i += 2 // \t
+                case 0x30...0x37: // octal \ooo
+                    var val = 0
+                    var k = i + 1
+                    var count = 0
+                    while k < utf8.count && count < 3 && (0x30...0x37).contains(utf8[k]) {
+                        val = (val << 3) + Int(utf8[k] - 0x30)
+                        k += 1
+                        count += 1
+                    }
+                    bytes.append(UInt8(val & 0xFF))
+                    i = k
+                default:
+                    bytes.append(next)
+                    i += 2
+                }
+            } else {
+                bytes.append(utf8[i])
+                i += 1
+            }
+        }
+        return String(bytes: bytes, encoding: .utf8) ?? s
+    }
+
+    /// Authoritative title priority: user-renamed annotation -> conversation_summaries.db.
+    nonisolated static func lookupAuthoritativeTitle(conversationId: String) -> String? {
+        lookupAnnotationTitle(conversationId: conversationId)
+            ?? lookupConversationSummaryTitle(conversationId: conversationId)
+    }
+
+    /// Backfills outdated/prompt-fallback titles in `usage_events` from Antigravity annotations & summaries DB.
+    func backfillConversationTitlesFromDisk() {
+        let fm = FileManager.default
+        let annDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/annotations", isDirectory: true)
+        var map: [String: String] = [:]
+
+        // 1) Read conversation_summaries.db first
+        let dbURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+        if fm.fileExists(atPath: dbURL.path) {
+            var sdb: OpaquePointer?
+            if sqlite3_open_v2(dbURL.path, &sdb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let sdb {
+                defer { sqlite3_close(sdb) }
+                sqlite3_busy_timeout(sdb, 300)
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(sdb, "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''", -1, &stmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(stmt) }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        if let cPtr = sqlite3_column_text(stmt, 0), let tPtr = sqlite3_column_text(stmt, 1) {
+                            let cid = String(cString: cPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let title = String(cString: tPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cid.isEmpty && !title.isEmpty { map[cid] = title }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Overlay user-edited annotations/*.pbtxt (highest priority)
+        if let files = try? fm.contentsOfDirectory(at: annDir, includingPropertiesForKeys: nil) {
+            for f in files where f.pathExtension == "pbtxt" {
+                let cid = f.deletingPathExtension().lastPathComponent
+                if let title = Self.lookupAnnotationTitle(conversationId: cid) {
+                    map[cid] = title
+                }
+            }
+        }
+
+        for (cid, title) in map {
+            db.syncConversationTitle(conversationId: cid, title: title)
+        }
+    }
+
     private nonisolated static func lookupConversationSummaryTitle(conversationId: String) -> String? {
         let dbURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
@@ -1801,7 +1942,10 @@ final class AntigravityService: ObservableObject {
                 }
 
                 if latestPrompt == nil {
-                    if let content = obj["content"] as? String, content.contains("<USER_REQUEST>"),
+                    let objType = (obj["type"] as? String ?? "").uppercased()
+                    let objSrc = (obj["source"] as? String ?? obj["role"] as? String ?? "").uppercased()
+                    let isUserStep = (objType == "USER_INPUT") || (objSrc == "USER" || objSrc == "USER_EXPLICIT" || objSrc == "HUMAN")
+                    if isUserStep, let content = obj["content"] as? String, content.contains("<USER_REQUEST>"),
                        let req = extractTag("USER_REQUEST", from: content) {
                         latestPrompt = req
                         latestPromptTs = (obj["created_at"] as? String) ?? ""
@@ -1819,7 +1963,7 @@ final class AntigravityService: ObservableObject {
             }
 
             let convId = cand.dir.lastPathComponent
-            var title: String? = lookupConversationSummaryTitle(conversationId: convId)
+            var title: String? = lookupAuthoritativeTitle(conversationId: convId)
             if title == nil {
                 let taskURL = cand.dir.appendingPathComponent("task.md")
                 if let taskText = try? String(contentsOf: taskURL, encoding: .utf8) {
@@ -1847,6 +1991,11 @@ final class AntigravityService: ObservableObject {
                     if line.contains("<USER_REQUEST>"),
                        let data = line.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       ({
+                           let objType = (obj["type"] as? String ?? "").uppercased()
+                           let objSrc = (obj["source"] as? String ?? obj["role"] as? String ?? "").uppercased()
+                           return objType == "USER_INPUT" || objSrc == "USER" || objSrc == "USER_EXPLICIT" || objSrc == "HUMAN"
+                       })(),
                        let content = obj["content"] as? String,
                        let req = extractTag("USER_REQUEST", from: content) {
                         let prose = stripMentionsForTitle(req)

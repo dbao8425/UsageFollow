@@ -16,6 +16,7 @@ enum ProviderTab: String, CaseIterable, Hashable {
     case claude = "Claude"
     case antigravity = "Antigravity"
     case gemini = "Gemini"
+    case aiStudio = "AI Studio"
     case chatgpt = "ChatGPT"
     case history = "Lịch sử"
 }
@@ -25,7 +26,13 @@ enum HistoryFilter: String, CaseIterable, Hashable {
     case claude = "Claude"
     case antigravity = "Antigravity"
     case gemini = "Gemini"
+    case aiStudio = "AI Studio"
     case chatgpt = "ChatGPT"
+    case perplexity = "Perplexity"
+    case grok = "Grok"
+    case poe = "Poe"
+    case deepseek = "DeepSeek"
+    case qwen = "Qwen"
 
     var providerQuery: String? {
         self == .all ? nil : rawValue
@@ -124,6 +131,50 @@ private struct NativeGlassButtonModifier: ViewModifier {
         } else {
             content.buttonStyle(.bordered)
         }
+    }
+}
+
+private struct FloatingGlassCapsuleModifier: ViewModifier {
+    let active: Bool
+    let hovered: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            active
+                                ? Color.accentColor.opacity(0.55)
+                                : Color.white.opacity(hovered ? 0.50 : 0.30),
+                            lineWidth: active ? 1.25 : 0.9
+                        )
+                )
+                .shadow(color: .black.opacity(hovered ? 0.22 : 0.14), radius: hovered ? 16 : 10, x: 0, y: 6)
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        active
+                            ? Color.accentColor.opacity(0.55)
+                            : Color.white.opacity(hovered ? 0.48 : 0.28),
+                        lineWidth: active ? 1.25 : 1.0
+                    )
+            )
+            .shadow(color: .black.opacity(hovered ? 0.22 : 0.14), radius: hovered ? 16 : 10, x: 0, y: 6)
     }
 }
 
@@ -373,6 +424,7 @@ struct PopoverView: View {
     @ObservedObject var claudeService: UsageService
     @ObservedObject var agyService: AntigravityService
     @ObservedObject var geminiService: GeminiService
+    @ObservedObject var aiStudioService: AiStudioService
     @ObservedObject var chatgptService: ChatGptService
     @ObservedObject var ingestServer: IngestServer
     @ObservedObject var updaterService: UpdaterService
@@ -380,8 +432,38 @@ struct PopoverView: View {
     @ObservedObject var notificationService: NotificationService
     @ObservedObject var db: UsageDatabase
     var onLogin: () -> Void = {}
+    var initialTab: ProviderTab = .all
+    var initialSettings: Bool = false
+    var onBackToControlCenter: (() -> Void)? = nil
 
     @State private var selectedTab: ProviderTab = .all
+    @State private var showTabDropdown = false
+    @State private var dropdownExpanded = false
+    @State private var hoveredTab: ProviderTab? = nil
+
+    private func openTabDropdown() {
+        showTabDropdown = true
+        dropdownExpanded = false
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                dropdownExpanded = true
+            }
+        }
+    }
+
+    private func closeTabDropdown(select tab: ProviderTab? = nil) {
+        if let tab {
+            selectedTab = tab
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            dropdownExpanded = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            if !dropdownExpanded {
+                showTabDropdown = false
+            }
+        }
+    }
     @State private var showSettingsPanel = false
 
     // Settings / Sync inputs
@@ -417,6 +499,8 @@ struct PopoverView: View {
     @State private var manualGeminiSurface = ""
     @State private var manualGeminiTitle = ""
     @State private var manualGeminiPrompt = ""
+    @State private var aiStudioProjectInput = ""
+    @State private var aiStudioLimitInput = ""
 
     // History inputs
     @State private var historyFilter: HistoryFilter = .all
@@ -431,56 +515,86 @@ struct PopoverView: View {
     }
 
     private var mainLayout: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerBar
+        ZStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                headerBar
 
-            if let manifest = updaterService.availableManifest, !showSettingsPanel {
-                updateBanner(manifest: manifest)
-            }
+                if let manifest = updaterService.availableManifest, !showSettingsPanel {
+                    updateBanner(manifest: manifest)
+                }
 
-            if showSettingsPanel {
-                ScrollView(.vertical, showsIndicators: true) {
-                    settingsAndSyncPanel
+                if showSettingsPanel {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        settingsAndSyncPanel
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                } else {
+                    tabBar
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            switch selectedTab {
+                            case .all:
+                                dashboardOverview
+                            case .claude:
+                                claudeSection(compact: false)
+                            case .antigravity:
+                                antigravitySection(compact: false)
+                            case .gemini:
+                                geminiSection
+                            case .aiStudio:
+                                aiStudioSection
+                            case .chatgpt:
+                                chatgptSection
+                            case .history:
+                                historySection
+                            }
+                        }
                         .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-            } else {
-                tabBar
-
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        switch selectedTab {
-                        case .all:
-                            dashboardOverview
-                        case .claude:
-                            claudeSection(compact: false)
-                        case .antigravity:
-                            antigravitySection(compact: false)
-                        case .gemini:
-                            geminiSection
-                        case .chatgpt:
-                            chatgptSection
-                        case .history:
-                            historySection
-                        }
                     }
-                    .padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-            }
 
-            footerBar
+                footerBar
+            }
+            .padding(12)
+            .blur(radius: dropdownExpanded ? 10 : 0)
+            .scaleEffect(dropdownExpanded ? 0.96 : 1.0)
+            .allowsHitTesting(!showTabDropdown)
+            .animation(.spring(response: 0.36, dampingFraction: 0.82), value: dropdownExpanded)
+
+            if showTabDropdown && !showSettingsPanel {
+                Color.black.opacity(dropdownExpanded ? 0.22 : 0.0)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .animation(.easeOut(duration: 0.24), value: dropdownExpanded)
+                    .onTapGesture {
+                        closeTabDropdown()
+                    }
+
+                controlCenterTabOverlay
+                    .padding(.top, 54)
+                    .padding(.horizontal, 26)
+            }
         }
-        .padding(12)
-        .frame(width: 440, height: 580)
+        .frame(maxWidth: onBackToControlCenter != nil ? .infinity : 420, maxHeight: onBackToControlCenter != nil ? .infinity : 576)
         .onAppear {
+            selectedTab = initialTab
+            showSettingsPanel = initialSettings
             syncClientIdInput = syncService.clientId
             syncClientSecretInput = syncService.clientSecret
             deviceNameInput = db.localDeviceName
+        }
+        .onChange(of: initialTab) { newVal in
+            selectedTab = newVal
+        }
+        .onChange(of: initialSettings) { newVal in
+            showSettingsPanel = newVal
         }
     }
 
@@ -488,6 +602,18 @@ struct PopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
+            if let onBack = onBackToControlCenter {
+                Button {
+                    onBack()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Quay lại Control Center")
+            }
             Text("Usage Follow").font(.headline)
             Text("v\(UpdaterService.currentVersion)")
                 .font(.caption2.weight(.bold))
@@ -502,7 +628,7 @@ struct PopoverView: View {
                     .help(syncService.email ?? "Google Sync đang bật")
             }
             Spacer()
-            if claudeService.loading || agyService.loading || geminiService.loading || chatgptService.loading || syncService.syncing {
+            if claudeService.loading || agyService.loading || geminiService.loading || aiStudioService.loading || chatgptService.loading || syncService.syncing {
                 ProgressView().controlSize(.small)
             }
             Button {
@@ -530,6 +656,7 @@ struct PopoverView: View {
                 claudeService.refresh()
                 agyService.refresh()
                 geminiService.refresh()
+                aiStudioService.refresh()
                 chatgptService.refresh()
                 if syncService.signedIn && syncService.syncEnabled {
                     Task { await syncService.syncNow() }
@@ -832,51 +959,246 @@ struct PopoverView: View {
         }
     }
 
+    private var aiProviderTabs: [ProviderTab] {
+        [.claude, .antigravity, .gemini, .aiStudio, .chatgpt]
+    }
+
+    private var isOnAiProviderTab: Bool {
+        aiProviderTabs.contains(selectedTab)
+    }
+
     private var tabBar: some View {
-        Group {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer(spacing: 4) {
-                    tabBarButtons
+        HStack(spacing: 4) {
+            // 1. Tổng quan (1-click)
+            let overviewActive = selectedTab == .all
+            Button {
+                if showTabDropdown {
+                    closeTabDropdown(select: .all)
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        selectedTab = .all
+                    }
                 }
-            } else {
-                tabBarButtons
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Tổng quan")
+                        .font(.caption.weight(overviewActive ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(overviewActive ? Color.primary.opacity(0.12) : Color.clear, in: Capsule())
+                .contentShape(Rectangle())
             }
-            #else
-            tabBarButtons
-            #endif
+            .buttonStyle(.plain)
+
+            // 2. Droplist chỉ gồm 5 công cụ AI
+            Button {
+                if showTabDropdown {
+                    closeTabDropdown()
+                } else {
+                    openTabDropdown()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isOnAiProviderTab, let kind = selectedTab.kind {
+                        ProviderLogo(kind: kind, size: 15)
+                        Text(selectedTab.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("Công cụ AI")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    if isOnAiProviderTab, let pctText = tabLiveBadge(for: selectedTab) {
+                        Text(pctText)
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showTabDropdown ? 180 : 0))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity)
+                .background(
+                    (isOnAiProviderTab || showTabDropdown) ? Color.primary.opacity(0.12) : Color.clear,
+                    in: Capsule()
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // 3. Lịch sử (1-click)
+            let historyActive = selectedTab == .history
+            Button {
+                if showTabDropdown {
+                    closeTabDropdown(select: .history)
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        selectedTab = .history
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Lịch sử")
+                        .font(.caption.weight(historyActive ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(historyActive ? Color.primary.opacity(0.12) : Color.clear, in: Capsule())
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .padding(4)
         .background(Color.primary.opacity(0.06), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
     }
 
-    private var tabBarButtons: some View {
-        HStack(spacing: 3) {
-            ForEach(ProviderTab.allCases, id: \.self) { tab in
+    /// Floating iOS/macOS 26 Control Center-style separate Liquid Glass capsules (no outer box).
+    private var controlCenterTabOverlay: some View {
+        Group {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 10) {
+                    floatingCapsuleStack
+                }
+            } else {
+                floatingCapsuleStack
+            }
+            #else
+            floatingCapsuleStack
+            #endif
+        }
+    }
+
+    private var floatingCapsuleStack: some View {
+        VStack(spacing: 10) {
+            ForEach(Array(aiProviderTabs.enumerated()), id: \.element) { idx, tab in
                 let active = selectedTab == tab
+                let hovered = hoveredTab == tab
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selectedTab = tab
-                    }
+                    closeTabDropdown(select: tab)
                 } label: {
-                    HStack(spacing: 4) {
-                        if let kind = tab.kind {
-                            ProviderLogo(kind: kind, size: 13)
-                        } else if let sym = tab.symbolName {
-                            Image(systemName: sym).font(.system(size: 11, weight: .medium))
+                    ZStack {
+                        // Centered title + subtitle (matches iOS 26 Focus capsule layout)
+                        VStack(spacing: 2) {
+                            Text(tab.rawValue)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            if let sub = tabLiveSubtitle(for: tab) {
+                                Text(sub)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
-                        Text(tab.rawValue)
-                            .font(.caption2.weight(active ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 44)
+
+                        // Left logo + Right checkmark/indicator
+                        HStack {
+                            if let kind = tab.kind {
+                                ProviderLogo(kind: kind, size: 22)
+                            }
+                            Spacer()
+                            if active {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            } else {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                            }
+                        }
                     }
+                    .padding(.horizontal, 18)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .frame(height: 54)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .modifier(TabGlassSelectionModifier(active: active, id: "activeTab", namespace: glassNS))
+                .modifier(FloatingGlassCapsuleModifier(active: active, hovered: hovered))
+                .offset(y: dropdownExpanded ? 0 : -CGFloat(idx) * 64 - 24)
+                .scaleEffect(dropdownExpanded ? (hovered ? 1.02 : 1.0) : (idx == 0 ? 0.78 : 0.62), anchor: .top)
+                .opacity(dropdownExpanded ? 1.0 : 0.0)
+                .animation(
+                    .spring(response: dropdownExpanded ? 0.42 : 0.26, dampingFraction: dropdownExpanded ? 0.78 : 0.88)
+                        .delay(dropdownExpanded ? Double(idx) * 0.032 : Double(aiProviderTabs.count - 1 - idx) * 0.018),
+                    value: dropdownExpanded
+                )
+                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: hovered)
+                .onHover { inside in
+                    hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                }
             }
+        }
+    }
+
+    private func tabLiveSubtitle(for tab: ProviderTab) -> String? {
+        switch tab {
+        case .claude:
+            if let p = claudeService.maxFiveHourPercent { return "Phiên 5h · \(fmt2(p))%" }
+            return "Web · Desktop · Code · Office"
+        case .antigravity:
+            if let p = agyService.maxUsedPercent { return "Đã dùng · \(fmt2(p))%" }
+            return "Gemini & Claude/GPT pools"
+        case .gemini:
+            if let p = geminiService.accounts.filter(\.enabled).compactMap(\.fiveHourPercent).max() {
+                return "Google One · \(fmt2(p))%"
+            }
+            return "Gemini Web & Google One"
+        case .aiStudio:
+            if aiStudioService.signedIn {
+                return "API hôm nay · \(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit) RPD"
+            }
+            return aiStudioService.webPrompts24h > 0
+                ? "Web 24h · \(aiStudioService.webPrompts24h) lượt"
+                : "Web & API Key (Cloud Monitoring)"
+        case .chatgpt:
+            if let p = chatgptService.fiveHourWindow?.usedPercent { return "Phiên 5h · \(fmt2(p))%" }
+            return "ChatGPT / Codex OAuth"
+        case .all, .history:
+            return nil
+        }
+    }
+
+    private func tabLiveBadge(for tab: ProviderTab) -> String? {
+        switch tab {
+        case .claude:
+            if let p = claudeService.maxFiveHourPercent { return "\(fmt2(p))%" }
+            return nil
+        case .antigravity:
+            if let p = agyService.maxUsedPercent { return "\(fmt2(p))%" }
+            return nil
+        case .gemini:
+            let p = geminiService.accounts.filter(\.enabled).compactMap(\.fiveHourPercent).max()
+            return p.map { "\(fmt2($0))%" }
+        case .aiStudio:
+            if aiStudioService.signedIn {
+                return "\(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit)"
+            }
+            return aiStudioService.webPrompts24h > 0 ? "\(aiStudioService.webPrompts24h) lượt" : nil
+        case .chatgpt:
+            if let p = chatgptService.fiveHourWindow?.usedPercent { return "\(fmt2(p))%" }
+            return nil
+        case .all, .history:
+            return nil
         }
     }
 
@@ -886,7 +1208,7 @@ struct PopoverView: View {
                 .fill(ingestServer.isListening ? Color.green : Color.orange)
                 .frame(width: 7, height: 7)
                 .help(ingestServer.isListening ? "Bridge extension đang nghe tại 127.0.0.1:47821" : "Bridge extension chưa bật (cổng 47821)")
-            if let t = [claudeService.lastUpdated, agyService.lastUpdated, geminiService.lastUpdated, chatgptService.lastUpdated].compactMap({ $0 }).max() {
+            if let t = [claudeService.lastUpdated, agyService.lastUpdated, geminiService.lastUpdated, aiStudioService.lastUpdated, chatgptService.lastUpdated].compactMap({ $0 }).max() {
                 Text("Cập nhật \(t.formatted(date: .omitted, time: .shortened))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1619,6 +1941,126 @@ struct PopoverView: View {
                 .padding(.top, 4)
             }
             .font(.caption.weight(.semibold))
+        }
+        .padding(10)
+        .contentCard(cornerRadius: 14)
+    }
+
+    // MARK: - Google AI Studio Section (Web Extension + Cloud Monitoring OAuth)
+
+    private var aiStudioSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("GOOGLE AI STUDIO").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                TagBadge(text: "Web & API Key", tint: .blue)
+                Spacer()
+                if aiStudioService.loading || aiStudioService.loggingIn {
+                    ProgressView().scaleEffect(0.6)
+                }
+                if aiStudioService.signedIn {
+                    Button("Làm mới") { aiStudioService.refresh() }
+                        .nativeGlassButton()
+                        .controlSize(.mini)
+                    Button("Đăng xuất") { aiStudioService.logoutGoogleCloud() }
+                        .nativeGlassButton()
+                        .controlSize(.mini)
+                }
+            }
+
+            Text("Theo dõi độc lập với Antigravity: tự bắt prompt & Rate Limits trên aistudio.google.com (Extension) và đếm RPD/RPM/429 cho API Key qua Google Cloud Monitoring.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let err = aiStudioService.error, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+
+            if !aiStudioService.signedIn {
+                Button {
+                    aiStudioService.loginGoogleCloud()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.icloud.fill")
+                        Text(aiStudioService.loggingIn ? "Đang chờ đăng nhập Google..." : "Kết nối Google Cloud (OAuth cho API Key)")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .nativeGlassButton(prominent: true)
+                .controlSize(.small)
+                .disabled(aiStudioService.loggingIn)
+            } else {
+                if let em = aiStudioService.email, !em.isEmpty {
+                    Text("Tài khoản: \(em)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !aiStudioService.projects.isEmpty {
+                    Picker("GCP Project", selection: Binding(
+                        get: { aiStudioService.projectId },
+                        set: { aiStudioService.setProjectId($0) }
+                    )) {
+                        ForEach(aiStudioService.projects) { p in
+                            Text("\(p.name) (\(p.id))").tag(p.id)
+                        }
+                    }
+                    .font(.caption)
+                }
+
+                HStack(spacing: 6) {
+                    TextField("Project ID (vd: gen-lang-client-...)", text: $aiStudioProjectInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onAppear {
+                            if aiStudioProjectInput.isEmpty { aiStudioProjectInput = aiStudioService.projectId }
+                            if aiStudioLimitInput.isEmpty { aiStudioLimitInput = String(aiStudioService.dailyLimit) }
+                        }
+                    Button("Áp dụng") {
+                        aiStudioService.setProjectId(aiStudioProjectInput)
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Giới hạn RPD:")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    TextField("1500", text: $aiStudioLimitInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .frame(width: 80)
+                    Button("Lưu RPD") {
+                        if let lim = Int(aiStudioLimitInput.trimmingCharacters(in: .whitespacesAndNewlines)), lim > 0 {
+                            aiStudioService.setDailyLimit(lim)
+                        }
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
+                    Spacer()
+                }
+
+                MetricBarRow(
+                    title: "API hôm nay (\(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit) RPD)",
+                    percent: aiStudioService.effectiveUsedPercent,
+                    resetLabel: "RPM: \(aiStudioService.requestsLastMinute) · Lỗi 429: \(aiStudioService.rateLimitErrorsToday) · Reset 00:00 PT",
+                    badge: aiStudioService.projectId.isEmpty ? nil : aiStudioService.projectId
+                )
+            }
+
+            HStack(spacing: 8) {
+                Text("Web AI Studio (24h): \(aiStudioService.webPrompts24h) lượt")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if let rpdU = aiStudioService.webRpdUsed, let rpdL = aiStudioService.webRpdLimit {
+                    Text("· Rate Limit Web: \(rpdU)/\(rpdL)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
         }
         .padding(10)
         .contentCard(cornerRadius: 14)

@@ -8,16 +8,33 @@ enum ProviderKind: String, CaseIterable {
     case claude = "Claude"
     case antigravity = "Antigravity"
     case gemini = "Gemini"
+    case aiStudio = "AI Studio"
     case chatgpt = "ChatGPT"
+    case perplexity = "Perplexity"
+    case grok = "Grok"
+    case poe = "Poe"
+    case deepseek = "DeepSeek"
+    case qwen = "Qwen"
 
-    var iconFile: String { rawValue.lowercased() }
+    var iconFile: String {
+        switch self {
+        case .aiStudio: return "aistudio"
+        default: return rawValue.lowercased()
+        }
+    }
 
     var color: Color {
         switch self {
         case .claude: return Color(red: 0.85, green: 0.36, blue: 0.19)
         case .antigravity: return Color(red: 0.50, green: 0.47, blue: 0.87)
         case .gemini: return Color(red: 0.22, green: 0.54, blue: 0.87)
+        case .aiStudio: return Color(red: 0.16, green: 0.48, blue: 0.94)
         case .chatgpt: return Color(red: 0.11, green: 0.62, blue: 0.46)
+        case .perplexity: return Color(red: 0.12, green: 0.66, blue: 0.68)
+        case .grok: return Color(red: 0.55, green: 0.58, blue: 0.66)
+        case .poe: return Color(red: 0.46, green: 0.38, blue: 0.90)
+        case .deepseek: return Color(red: 0.24, green: 0.45, blue: 0.95)
+        case .qwen: return Color(red: 0.44, green: 0.35, blue: 0.92)
         }
     }
 
@@ -32,6 +49,7 @@ extension ProviderTab {
         case .claude: return .claude
         case .antigravity: return .antigravity
         case .gemini: return .gemini
+        case .aiStudio: return .aiStudio
         case .chatgpt: return .chatgpt
         default: return nil
         }
@@ -68,7 +86,7 @@ struct ProviderLogo: View {
 
     var body: some View {
         if let img = LogoCache.image(kind.iconFile) {
-            if kind == .chatgpt {
+            if kind == .chatgpt || kind == .grok {
                 Image(nsImage: img)
                     .renderingMode(.template)
                     .resizable()

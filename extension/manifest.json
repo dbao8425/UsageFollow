@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Usage Follow Bridge (Gemini Web / Google One)",
-  "version": "2.7.6",
-  "version_name": "2.7.6",
-  "description": "Tự động đồng bộ % sử dụng thực tế từ Gemini Web (gemini.google.com/usage), Claude Web (claude.ai) và prompt ChatGPT Web (chatgpt.com) về app Usage Follow.",
+  "version": "2.8.0",
+  "version_name": "2.8.0",
+  "description": "Tự động đồng bộ hạn mức và prompt từ Gemini Web, Google AI Studio, Claude Web, ChatGPT Web, Perplexity, Grok, Poe, DeepSeek và Qwen về app Usage Follow.",
   "permissions": [
     "storage",
     "alarms",
@@ -17,7 +17,15 @@
     "https://claude.ai/*",
     "http://127.0.0.1:47821/*",
     "https://chatgpt.com/*",
-    "https://chat.openai.com/*"
+    "https://chat.openai.com/*",
+    "https://aistudio.google.com/*",
+    "https://www.perplexity.ai/*",
+    "https://perplexity.ai/*",
+    "https://grok.com/*",
+    "https://x.com/*",
+    "https://poe.com/*",
+    "https://chat.deepseek.com/*",
+    "https://chat.qwen.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -50,6 +58,30 @@
       ],
       "js": [
         "content_chatgpt.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
+        "content_aistudio.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*",
+        "https://grok.com/*",
+        "https://x.com/i/grok*",
+        "https://poe.com/*",
+        "https://chat.deepseek.com/*",
+        "https://chat.qwen.ai/*"
+      ],
+      "js": [
+        "content_web_ai.js"
       ],
       "run_at": "document_idle"
     }

@@ -422,6 +422,10 @@ final class UsageService: ObservableObject {
             let resolvedPrompt = incomingPrompt ?? enrichedSnap?.promptContent
             let resolvedSurface = enrichedSnap?.surfaceOverride ?? incomingSurface
 
+            if let cid = resolvedConvId, let t = resolvedTitle {
+                self.db.syncConversationTitle(conversationId: cid, title: t)
+            }
+
             if delta5h, let p5 = prev5h, let fh = mergedUsage.five_hour {
                 self.db.recordEvent(NewUsageEvent(
                     provider: "Claude",
@@ -500,8 +504,19 @@ final class UsageService: ObservableObject {
                 snapshot = webSnap
             }
         }
-        let surface = snapshot?.surfaceOverride
-            ?? ((fhDeltaTriggered || sdDeltaTriggered) ? SurfaceDetector.detectSurface(for: "Claude") : "Claude (Web/Desktop)")
+        let frontSurface = (fhDeltaTriggered || sdDeltaTriggered) ? SurfaceDetector.detectSurface(for: "Claude") : "Claude (Web/Desktop)"
+        let surface: String = {
+            // If Claude Code wrote a turn within the last 45s, trust Claude Code CLI
+            if snapshot?.surfaceOverride == "Claude Code CLI",
+               let ts = snapshot?.updatedAt,
+               Date().timeIntervalSince(ts) < 45 {
+                return "Claude Code CLI"
+            }
+            if frontSurface.hasPrefix("MS ") {
+                return frontSurface
+            }
+            return snapshot?.surfaceOverride ?? frontSurface
+        }()
 
         if let fh = newUsage.five_hour {
             let cur = fh.percent

@@ -1,4 +1,4 @@
-//! SQLite Database for Usage Follow v2.7.6.
+//! SQLite Database for Usage Follow v2.8.0.
 //! Stores multi-account metadata, cross-device sync state, and detailed usage events
 //! (provider, account, model+version, effort, conversation_id/title, prompt_content,
 //! surface, 2-decimal percentages, event_uid, device_id, device_name, synced_at).
@@ -667,6 +667,30 @@ impl UsageDatabase {
             DB_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         ok
+    }
+
+    /// Updates `conversation_title` for all existing rows sharing `conversation_id` when
+    /// a user renames a conversation or an authoritative title becomes available.
+    pub fn sync_conversation_title(&self, conversation_id: &str, title: &str) -> usize {
+        let cid = conversation_id.trim();
+        let clean = truncate_str(title.trim(), 140);
+        if cid.is_empty() || clean.is_empty() {
+            return 0;
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE usage_events
+                 SET conversation_title = ?1
+                 WHERE conversation_id = ?2
+                   AND COALESCE(conversation_title, '') != ?1",
+                params![clean, cid],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            DB_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
     }
 
     fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageEvent> {

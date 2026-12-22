@@ -255,6 +255,10 @@ final class GeminiService: ObservableObject {
             return raw
         }()
 
+        if let cid = conversationId, let t = cleanTitle {
+            db.syncConversationTitle(conversationId: cid, title: t)
+        }
+
         if !isSyncOnly {
             let dbCount5h = db.countRecentEvents(provider: "Gemini", accountId: accountId, hours: 5)
             let oldP = fiveHourPercent.map { max(0.0, round2($0 - 1.0)) } ?? min(99.0, Double(dbCount5h))

@@ -203,6 +203,7 @@ struct SharedServices {
     claude: UsageService,
     agy: AntigravityService,
     gemini: GeminiService,
+    aistudio: crate::aistudio_service::AiStudioService,
     chatgpt: crate::chatgpt_service::ChatGptService,
     updater: UpdaterService,
     sync: SyncService,
@@ -216,6 +217,7 @@ impl PartialEq for SharedServices {
         Arc::ptr_eq(&self.claude.state, &other.claude.state)
             && Arc::ptr_eq(&self.agy.state, &other.agy.state)
             && Arc::ptr_eq(&self.gemini.state, &other.gemini.state)
+            && Arc::ptr_eq(&self.aistudio.state, &other.aistudio.state)
             && Arc::ptr_eq(&self.chatgpt.state, &other.chatgpt.state)
             && Arc::ptr_eq(&self.updater.state, &other.updater.state)
             && Arc::ptr_eq(&self.sync.state, &other.sync.state)
@@ -308,7 +310,7 @@ impl Application for UsageFollowApp {
         );
 
         let tray_icon = NotifyIcon::new(input.icon_path.clone())
-            .tooltip("Usage Follow v2.7.6 (Bấm để mở popup)")
+            .tooltip("Usage Follow v2.8.0 (Bấm để mở popup)")
             .on_activate(context.callback(AppMsg::ToggleMain))
             .menu(menu);
 
@@ -333,6 +335,7 @@ enum ActiveTab {
     Claude,
     Antigravity,
     Gemini,
+    AiStudio,
     ChatGpt,
     History,
     Settings,
@@ -356,6 +359,7 @@ enum HistoryFilter {
     Claude,
     Antigravity,
     Gemini,
+    AiStudio,
     ChatGpt,
 }
 
@@ -366,6 +370,7 @@ impl HistoryFilter {
             HistoryFilter::Claude => Some("Claude"),
             HistoryFilter::Antigravity => Some("Antigravity"),
             HistoryFilter::Gemini => Some("Gemini"),
+            HistoryFilter::AiStudio => Some("AI Studio"),
             HistoryFilter::ChatGpt => Some("ChatGPT"),
         }
     }
@@ -380,6 +385,7 @@ struct Snapshot {
     agy: Option<AntigravityState>,
     agy_saved_accounts: Vec<AccountRecord>,
     gemini: GeminiState,
+    aistudio: crate::aistudio_service::AiStudioState,
     chatgpt: crate::chatgpt_service::ChatGptState,
     updater: UpdaterState,
     sync: SyncStateSnapshot,
@@ -401,6 +407,7 @@ fn read_snapshot(
     let agy = services.agy.state.lock().map(|s| s.clone()).ok();
     let agy_saved_accounts = services.agy.list_accounts();
     let gemini = services.gemini.list_state();
+    let aistudio = services.aistudio.snapshot();
     let chatgpt = services.chatgpt.list_state();
     let updater = services.updater.snapshot();
     let sync = services.sync.snapshot();
@@ -453,6 +460,7 @@ fn read_snapshot(
         agy,
         agy_saved_accounts,
         gemini,
+        aistudio,
         chatgpt,
         updater,
         sync,
@@ -468,6 +476,7 @@ fn read_snapshot(
 #[derive(Clone)]
 enum WinMsg {
     TabChanged(String),
+    ToggleTabDropdown,
     GoToHistory,
     SetOverviewChartMode(OverviewChartMode),
     RefreshAll,
@@ -543,11 +552,19 @@ enum WinMsg {
     AgySyncFinished(Option<(bool, String)>),
     GeminiSyncFinished(Option<(bool, String)>),
     ChatGptSyncFinished(Option<(bool, String)>),
+    AiStudioLogin,
+    AiStudioLogout,
+    AiStudioRefresh,
+    AiStudioProjectChanged(String),
+    AiStudioLimitChanged(String),
+    AiStudioSaveConfig,
+    AiStudioSyncFinished(Option<(bool, String)>),
 }
 
 struct MainWindow {
     services: SharedServices,
     tab: ActiveTab,
+    tab_dropdown_open: bool,
     chart_mode: OverviewChartMode,
     theme: WindowTheme,
     snapshot: Snapshot,
@@ -569,6 +586,13 @@ struct MainWindow {
     gemini_email: String,
     gemini_api_key: String,
     gemini_notice: Option<(bool, String)>,
+
+    // Google AI Studio state
+    aistudio_project: String,
+    aistudio_limit: String,
+    aistudio_notice: Option<(bool, String)>,
+    busy_aistudio: bool,
+    _bg_aistudio: Option<ComponentTask>,
 
     // ChatGPT state
     chatgpt_notice: Option<(bool, String)>,
@@ -733,6 +757,7 @@ impl Component for MainWindow {
         Self {
             services: input.services.clone(),
             tab: ActiveTab::Overview,
+            tab_dropdown_open: false,
             chart_mode: OverviewChartMode::Bars,
             theme: WindowTheme::System,
             snapshot,
@@ -748,6 +773,11 @@ impl Component for MainWindow {
             gemini_email: String::new(),
             gemini_api_key: String::new(),
             gemini_notice: None,
+            aistudio_project: snapshot.aistudio.project_id.clone(),
+            aistudio_limit: snapshot.aistudio.daily_limit.to_string(),
+            aistudio_notice: None,
+            busy_aistudio: false,
+            _bg_aistudio: None,
             chatgpt_notice: None,
             busy_chatgpt: false,
             _bg_chatgpt: None,
@@ -802,12 +832,15 @@ impl Component for MainWindow {
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
         match message {
             WinMsg::TabChanged(label) => {
+                self.tab_dropdown_open = false;
                 if label.starts_with("Claude") {
                     self.tab = ActiveTab::Claude;
                 } else if label.starts_with("Antigravity") {
                     self.tab = ActiveTab::Antigravity;
                 } else if label.starts_with("Gemini") {
                     self.tab = ActiveTab::Gemini;
+                } else if label.starts_with("AI Studio") {
+                    self.tab = ActiveTab::AiStudio;
                 } else if label.starts_with("ChatGPT") {
                     self.tab = ActiveTab::ChatGpt;
                 } else if label.starts_with("Lịch sử") {
@@ -815,6 +848,9 @@ impl Component for MainWindow {
                 } else if label.starts_with("Tổng quan") {
                     self.tab = ActiveTab::Overview;
                 }
+            }
+            WinMsg::ToggleTabDropdown => {
+                self.tab_dropdown_open = !self.tab_dropdown_open;
             }
             WinMsg::GoToHistory => {
                 self.tab = ActiveTab::History;
@@ -1053,6 +1089,64 @@ impl Component for MainWindow {
             WinMsg::GeminiLabelChanged(v) => self.gemini_label = v,
             WinMsg::GeminiEmailChanged(v) => self.gemini_email = v,
             WinMsg::GeminiApiKeyChanged(v) => self.gemini_api_key = v,
+            WinMsg::AiStudioProjectChanged(v) => self.aistudio_project = v,
+            WinMsg::AiStudioLimitChanged(v) => self.aistudio_limit = v,
+            WinMsg::AiStudioSaveConfig => {
+                let pid = self.aistudio_project.trim().to_string();
+                let lim = self.aistudio_limit.trim().parse::<i64>().ok();
+                self.services.aistudio.set_config(&pid, lim);
+                let svc = self.services.aistudio.clone();
+                self.busy_aistudio = true;
+                self._bg_aistudio = Some(context.spawn_background(move |_| {
+                    svc.refresh_blocking();
+                    WinMsg::AiStudioSyncFinished(Some((
+                        false,
+                        "Đã lưu cấu hình Google AI Studio.".to_string(),
+                    )))
+                }));
+            }
+            WinMsg::AiStudioLogin => {
+                if !self.busy_aistudio {
+                    self.busy_aistudio = true;
+                    self.aistudio_notice = None;
+                    let svc = self.services.aistudio.clone();
+                    self._bg_aistudio = Some(context.spawn_background(move |_| {
+                        match svc.login_google_cloud_blocking() {
+                            Ok(()) => WinMsg::AiStudioSyncFinished(Some((
+                                false,
+                                "Đã kết nối Google Cloud cho AI Studio.".to_string(),
+                            ))),
+                            Err(e) => WinMsg::AiStudioSyncFinished(Some((true, e))),
+                        }
+                    }));
+                }
+            }
+            WinMsg::AiStudioLogout => {
+                self.services.aistudio.logout();
+                self.aistudio_notice = Some((false, "Đã ngắt kết nối Google Cloud.".to_string()));
+                self.refresh_snapshot();
+            }
+            WinMsg::AiStudioRefresh => {
+                if !self.busy_aistudio {
+                    self.busy_aistudio = true;
+                    let svc = self.services.aistudio.clone();
+                    self._bg_aistudio = Some(context.spawn_background(move |_| {
+                        svc.refresh_blocking();
+                        WinMsg::AiStudioSyncFinished(None)
+                    }));
+                }
+            }
+            WinMsg::AiStudioSyncFinished(notice) => {
+                self.busy_aistudio = false;
+                self._bg_aistudio = None;
+                if let Some(n) = notice {
+                    self.aistudio_notice = Some(n);
+                }
+                self.refresh_snapshot();
+                if self.aistudio_project.is_empty() && !self.snapshot.aistudio.project_id.is_empty() {
+                    self.aistudio_project = self.snapshot.aistudio.project_id.clone();
+                }
+            }
             WinMsg::AddGeminiAccount => {
                 let label = self.gemini_label.trim().to_string();
                 let email = self.gemini_email.trim().to_string();
@@ -1454,55 +1548,128 @@ impl Component for MainWindow {
                 .into()
         } else {
             let _ = (&claude_tab_label, &agy_tab_label);
-            let t0 = Border::new().grid_column(0).content(tab_item_button(
+            let is_ai_tab = matches!(
+                self.tab,
+                ActiveTab::Claude
+                    | ActiveTab::Antigravity
+                    | ActiveTab::Gemini
+                    | ActiveTab::AiStudio
+                    | ActiveTab::ChatGpt
+            );
+            let (ai_icon, ai_label): (View, &str) = match self.tab {
+                ActiveTab::Claude => (provider_logo_view("Claude", 15.0), "Claude"),
+                ActiveTab::Antigravity => (provider_logo_view("Antigravity", 15.0), "Antigravity"),
+                ActiveTab::Gemini => (provider_logo_view("Gemini", 15.0), "Gemini"),
+                ActiveTab::AiStudio => (provider_logo_view("AI Studio", 15.0), "AI Studio"),
+                ActiveTab::ChatGpt => (provider_logo_view("ChatGPT", 15.0), "ChatGPT"),
+                _ => (SymbolIcon::new().symbol(Symbol::AllApps).into(), "Công cụ AI"),
+            };
+
+            let overview_btn = Border::new().grid_column(0).content(tab_item_button(
                 SymbolIcon::new().symbol(Symbol::AllApps).into(),
                 "Tổng quan",
                 self.tab == ActiveTab::Overview,
                 context.message(WinMsg::TabChanged("Tổng quan".to_string())),
             ));
-            let t1 = Border::new().grid_column(1).content(tab_item_button(
-                provider_logo_view("Claude", 16.0),
-                "Claude",
-                self.tab == ActiveTab::Claude,
-                context.message(WinMsg::TabChanged("Claude".to_string())),
-            ));
-            let t2 = Border::new().grid_column(2).content(tab_item_button(
-                provider_logo_view("Antigravity", 16.0),
-                "Antigravity",
-                self.tab == ActiveTab::Antigravity,
-                context.message(WinMsg::TabChanged("Antigravity".to_string())),
-            ));
-            let t3 = Border::new().grid_column(3).content(tab_item_button(
-                provider_logo_view("Gemini", 16.0),
-                "Gemini",
-                self.tab == ActiveTab::Gemini,
-                context.message(WinMsg::TabChanged("Gemini".to_string())),
-            ));
-            let t4 = Border::new().grid_column(4).content(tab_item_button(
-                provider_logo_view("ChatGPT", 16.0),
-                "ChatGPT",
-                self.tab == ActiveTab::ChatGpt,
-                context.message(WinMsg::TabChanged("ChatGPT".to_string())),
-            ));
-            let t5 = Border::new().grid_column(5).content(tab_item_button(
+
+            let ai_trigger = Border::new().grid_column(1).content(
+                filter_pill(
+                    Button::new()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                        .on_click(context.message(WinMsg::ToggleTabDropdown))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                .column_spacing(6.0)
+                                .children((
+                                    Border::new().grid_column(0).content(ai_icon),
+                                    TextBlock::new()
+                                        .grid_column(1)
+                                        .text(ai_label)
+                                        .font_size(12.5)
+                                        .font_weight(if is_ai_tab {
+                                            FontWeight::SEMI_BOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new()
+                                        .grid_column(2)
+                                        .text(if self.tab_dropdown_open { "▴" } else { "▾" })
+                                        .font_size(11.0)
+                                        .foreground(Color::rgb(130, 135, 145))
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                )),
+                        ),
+                    is_ai_tab || self.tab_dropdown_open,
+                ),
+            );
+
+            let history_btn = Border::new().grid_column(2).content(tab_item_button(
                 SymbolIcon::new().symbol(Symbol::Clock).into(),
                 "Lịch sử",
                 self.tab == ActiveTab::History,
                 context.message(WinMsg::TabChanged("Lịch sử".to_string())),
             ));
 
-            Grid::new()
+            let top_row = Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .column_spacing(6.0)
+                .children((overview_btn, ai_trigger, history_btn));
+
+            let mut nav_stack: Vec<View> = vec![top_row.into()];
+            if self.tab_dropdown_open {
+                let items: Vec<(View, &str, ActiveTab)> = vec![
+                    (provider_logo_view("Claude", 16.0), "Claude", ActiveTab::Claude),
+                    (provider_logo_view("Antigravity", 16.0), "Antigravity", ActiveTab::Antigravity),
+                    (provider_logo_view("Gemini", 16.0), "Gemini", ActiveTab::Gemini),
+                    (provider_logo_view("AI Studio", 16.0), "AI Studio", ActiveTab::AiStudio),
+                    (provider_logo_view("ChatGPT", 16.0), "ChatGPT", ActiveTab::ChatGpt),
+                ];
+                let rows: Vec<View> = items
+                    .into_iter()
+                    .map(|(icon, label, kind)| {
+                        let active = self.tab == kind;
+                        let lbl = label.to_string();
+                        Button::new()
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                            .on_click(context.message(WinMsg::TabChanged(lbl)))
+                            .content(
+                                Grid::new()
+                                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                    .column_spacing(10.0)
+                                    .children((
+                                        Border::new().grid_column(0).content(icon),
+                                        TextBlock::new()
+                                            .grid_column(1)
+                                            .text(label)
+                                            .font_size(12.5)
+                                            .font_weight(if active {
+                                                FontWeight::SEMI_BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                        TextBlock::new()
+                                            .grid_column(2)
+                                            .text(if active { "✓" } else { "" })
+                                            .font_size(12.0)
+                                            .foreground(Color::rgb(59, 130, 246))
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                    )),
+                            )
+                            .into()
+                    })
+                    .collect();
+                nav_stack.push(card_border(StackPanel::new().spacing(4.0).children(rows)));
+            }
+
+            StackPanel::new()
                 .grid_row(1)
-                .columns([
-                    GridLength::STAR,
-                    GridLength::STAR,
-                    GridLength::STAR,
-                    GridLength::STAR,
-                    GridLength::STAR,
-                    GridLength::STAR,
-                ])
-                .column_spacing(2.0)
-                .children((t0, t1, t2, t3, t4, t5))
+                .spacing(6.0)
+                .children(nav_stack)
                 .into()
         };
 
@@ -1547,6 +1714,7 @@ impl Component for MainWindow {
             ActiveTab::Claude => self.build_claude_sections(context),
             ActiveTab::Antigravity => self.build_agy_sections(context),
             ActiveTab::Gemini => self.build_gemini_sections(context),
+            ActiveTab::AiStudio => self.build_aistudio_sections(context),
             ActiveTab::ChatGpt => self.build_chatgpt_sections(context),
             ActiveTab::History => self.build_history_sections(context),
             ActiveTab::Settings => self.build_settings_sections(context),
@@ -2764,6 +2932,148 @@ impl MainWindow {
         out
     }
 
+    fn build_aistudio_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
+        let mut out: Vec<View> = Vec::new();
+        let ais = &self.snapshot.aistudio;
+        let mut ais_items: Vec<View> = Vec::new();
+        ais_items.push(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(8.0)
+                .children((
+                    TextBlock::new()
+                        .text("GOOGLE AI STUDIO (Web & API Key)")
+                        .font_size(12.5)
+                        .font_weight(FontWeight::BOLD)
+                        .foreground(Color::rgb(59, 130, 246)),
+                    StackPanel::new()
+                        .grid_column(1)
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .children(if ais.signed_in {
+                            vec![
+                                Button::new()
+                                    .content("Làm mới")
+                                    .on_click(context.message(WinMsg::AiStudioRefresh))
+                                    .into(),
+                                Button::new()
+                                    .content("Đăng xuất")
+                                    .on_click(context.message(WinMsg::AiStudioLogout))
+                                    .into(),
+                            ]
+                        } else {
+                            Vec::new()
+                        }),
+                ))
+                .into(),
+        );
+        ais_items.push(
+            TextBlock::new()
+                .text("Theo dõi riêng Google AI Studio (độc lập với Antigravity): bắt prompt/Rate Limits từ aistudio.google.com và đếm RPD/RPM/429 cho API Key qua Cloud Monitoring.")
+                .font_size(11.0)
+                .foreground(Color::rgb(130, 135, 145))
+                .text_wrapping(TextWrapping::Wrap)
+                .into(),
+        );
+        if let Some(ref err) = ais.error {
+            if !err.trim().is_empty() {
+                ais_items.push(
+                    TextBlock::new()
+                        .text(err)
+                        .font_size(11.0)
+                        .foreground(Color::rgb(220, 38, 38))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into(),
+                );
+            }
+        }
+        if let Some((is_err, ref msg)) = self.aistudio_notice {
+            ais_items.push(
+                TextBlock::new()
+                    .text(msg)
+                    .font_size(11.0)
+                    .foreground(if is_err {
+                        Color::rgb(220, 38, 38)
+                    } else {
+                        Color::rgb(16, 185, 129)
+                    })
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+        }
+        if !ais.signed_in {
+            ais_items.push(
+                Button::new()
+                    .content(if self.busy_aistudio {
+                        "Đang chờ đăng nhập Google..."
+                    } else {
+                        "Kết nối Google Cloud (OAuth cho API Key)"
+                    })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_click(context.message(WinMsg::AiStudioLogin))
+                    .into(),
+            );
+        } else {
+            let pct = ais.effective_used_percent();
+            let summary = format!(
+                "API 24h: {}/{} RPD ({:.1}%) · RPM: {} · Lỗi 429: {}",
+                ais.requests_today,
+                ais.daily_limit,
+                pct,
+                ais.requests_last_minute,
+                ais.errors_429_today
+            );
+            ais_items.push(
+                TextBlock::new()
+                    .text(&summary)
+                    .font_size(12.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .into(),
+            );
+            ais_items.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Pixel(90.0), GridLength::Auto])
+                    .column_spacing(6.0)
+                    .children((
+                        TextBox::new()
+                            .placeholder_text("GCP Project ID (gen-lang-client-...)")
+                            .text(&self.aistudio_project)
+                            .on_text_changed(context.callback(|v: Rc<str>| {
+                                WinMsg::AiStudioProjectChanged(v.to_string())
+                            })),
+                        TextBox::new()
+                            .grid_column(1)
+                            .placeholder_text("RPD")
+                            .text(&self.aistudio_limit)
+                            .on_text_changed(context.callback(|v: Rc<str>| {
+                                WinMsg::AiStudioLimitChanged(v.to_string())
+                            })),
+                        Button::new()
+                            .grid_column(2)
+                            .content("Lưu")
+                            .on_click(context.message(WinMsg::AiStudioSaveConfig)),
+                    ))
+                    .into(),
+            );
+        }
+        let web_line = match (ais.web_rpd_used, ais.web_rpd_limit) {
+            (Some(u), Some(l)) => format!(
+                "Web AI Studio (24h): {} lượt · Rate Limit Web: {}/{}",
+                ais.web_prompts_24h, u, l
+            ),
+            _ => format!("Web AI Studio (24h): {} lượt", ais.web_prompts_24h),
+        };
+        ais_items.push(
+            TextBlock::new()
+                .text(&web_line)
+                .font_size(11.0)
+                .foreground(Color::rgb(130, 135, 145))
+                .into(),
+        );
+        out.push(card_border(StackPanel::new().spacing(8.0).children(ais_items)));
+        out
+    }
+
     fn build_history_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
 
@@ -2797,6 +3107,12 @@ impl MainWindow {
                         .content("Gemini")
                         .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::Gemini))),
                     self.history_filter == HistoryFilter::Gemini,
+                ),
+                filter_pill(
+                    Button::new()
+                        .content("AI Studio")
+                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::AiStudio))),
+                    self.history_filter == HistoryFilter::AiStudio,
                 ),
                 filter_pill(
                     Button::new()
@@ -3606,6 +3922,7 @@ pub fn run_app(
     claude_svc: UsageService,
     agy_svc: AntigravityService,
     gemini_svc: GeminiService,
+    aistudio_svc: crate::aistudio_service::AiStudioService,
     chatgpt_svc: crate::chatgpt_service::ChatGptService,
     updater_svc: UpdaterService,
     sync_svc: SyncService,
@@ -3616,6 +3933,7 @@ pub fn run_app(
         claude: claude_svc,
         agy: agy_svc,
         gemini: gemini_svc,
+        aistudio: aistudio_svc,
         chatgpt: chatgpt_svc,
         updater: updater_svc,
         sync: sync_svc,

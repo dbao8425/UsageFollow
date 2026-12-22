@@ -165,6 +165,9 @@ impl AntigravityService {
                 )
             })
             .unwrap_or((0, 0));
+        if let Ok(d) = db.lock() {
+            backfill_conversation_titles_from_disk(&d);
+        }
         let hook_ready = is_hook_installed() || turn_count_5h > 0 || turn_count_7d > 0;
         Self {
             state: Arc::new(Mutex::new(AntigravityState {
@@ -294,15 +297,14 @@ if ($tpath -and (Test-Path -LiteralPath $tpath)) {
                     $rawModel = $Matches[1].Trim()
                 }
                 if (-not $prompt) {
-                    if ($contentStr -match '(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>') {
+                    $src = (Get-StrProp $obj @('source', 'role', 'type'))
+                    $isUser = $src -and ($src.ToUpperInvariant() -in @('USER', 'USER_EXPLICIT', 'USER_INPUT', 'HUMAN'))
+                    if ($isUser -and $contentStr -match '(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>') {
                         $cand = $Matches[1].Trim()
                         if ($cand) { $prompt = $cand }
-                    } else {
-                        $src = (Get-StrProp $obj @('source', 'role', 'type'))
-                        if ($src -and ($src.ToUpperInvariant() -in @('USER', 'USER_EXPLICIT', 'USER_INPUT', 'HUMAN'))) {
-                            if (-not $contentStr.StartsWith('The following is a <SYSTEM_MESSAGE>')) {
-                                $prompt = $contentStr
-                            }
+                    } elseif ($isUser) {
+                        if (-not $contentStr.StartsWith('The following is a <SYSTEM_MESSAGE>')) {
+                            $prompt = $contentStr
                         }
                     }
                 }
@@ -517,11 +519,26 @@ Write-Output '{}'
         };
 
         let brain = read_latest_antigravity_brain_meta();
-        let conv_title = conv_title_in
+        let resolved_conv_id = conv_id
+            .clone()
+            .or(cached_conv_id)
+            .or_else(|| brain.as_ref().and_then(|b| b.conversation_id.clone()));
+        let auth_title = resolved_conv_id
+            .as_deref()
+            .and_then(read_authoritative_conversation_title);
+        if let (Some(cid), Some(t)) = (resolved_conv_id.as_deref(), auth_title.as_deref()) {
+            if let Ok(db) = self.db.lock() {
+                db.sync_conversation_title(cid, t);
+            }
+            if let Ok(mut hc) = self.hook_cache.lock() {
+                hc.last_title = Some(t.to_string());
+            }
+        }
+        let conv_title = auth_title
+            .or(conv_title_in)
             .or(cached_title)
             .or_else(|| brain.as_ref().and_then(|b| b.conversation_title.clone()));
         let resolved_prompt = prompt.or_else(|| brain.and_then(|b| b.prompt_content));
-        let resolved_conv_id = conv_id.clone().or(cached_conv_id);
 
         let has_prompt = resolved_prompt.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
         let is_prompt_submit = scope_clean.eq_ignore_ascii_case("UserPromptSubmit");
@@ -991,9 +1008,12 @@ Write-Output '{}'
             .as_ref()
             .and_then(|h| h.2.clone())
             .or_else(|| brain.as_ref().and_then(|b| b.conversation_id.clone()));
-        let conv_title = hook_meta
-            .as_ref()
-            .and_then(|h| h.3.clone())
+        let auth_title = conv_id
+            .as_deref()
+            .and_then(read_authoritative_conversation_title);
+        let conv_title = auth_title
+            .clone()
+            .or_else(|| hook_meta.as_ref().and_then(|h| h.3.clone()))
             .or_else(|| brain.as_ref().and_then(|b| b.conversation_title.clone()));
         let prompt_content = hook_meta
             .as_ref()
@@ -1003,6 +1023,9 @@ Write-Output '{}'
         let Ok(db) = self.db.lock() else {
             return;
         };
+        if let (Some(cid), Some(t)) = (conv_id.as_deref(), auth_title.as_deref()) {
+            db.sync_conversation_title(cid, t);
+        }
 
         // When quota_groups is non-empty, record ONLY from quota_groups (1 clean event per changed window)
         // so shared-bucket backend models never emit duplicate cards.
@@ -1384,7 +1407,7 @@ fn read_latest_antigravity_brain_meta() -> Option<BrainMeta> {
         if prompt_content.is_none() {
             continue;
         }
-        let conversation_title = read_conversation_summary_title(&conv_id)
+        let conversation_title = read_authoritative_conversation_title(&conv_id)
             .or_else(|| read_brain_title(&conv_dir))
             .or_else(|| read_first_transcript_prompt_title(&transcript_path))
             .or(first_prompt_title)
@@ -1653,16 +1676,14 @@ fn read_transcript_meta(
                 }
             }
 
-            // Check <USER_REQUEST>...</USER_REQUEST> (appears in GENERIC / USER_EXPLICIT / USER_INPUT)
-            if let Some(req) = extract_tag_inner(content, "<USER_REQUEST>", "</USER_REQUEST>") {
-                record_user_msg(req, created_at);
-                continue;
-            }
-
             let src = val.get("source").and_then(|v| v.as_str()).unwrap_or("");
             let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let is_user = src == "USER" || src == "USER_EXPLICIT" || ty == "USER_INPUT";
             if is_user {
+                if let Some(req) = extract_tag_inner(content, "<USER_REQUEST>", "</USER_REQUEST>") {
+                    record_user_msg(req, created_at);
+                    continue;
+                }
                 let c = content.trim();
                 if !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
                     record_user_msg(c, created_at);
@@ -1679,6 +1700,131 @@ fn read_transcript_meta(
         chosen_title,
         latest_prompt_ts,
     )
+}
+
+fn unescape_proto_text_string(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'"' => { out.push(b'"'); i += 2; }
+                b'\\' => { out.push(b'\\'); i += 2; }
+                b'n' => { out.push(b'\n'); i += 2; }
+                b'r' => { out.push(b'\r'); i += 2; }
+                b't' => { out.push(b'\t'); i += 2; }
+                b'0'..=b'7' => {
+                    let mut val: u32 = 0;
+                    let mut k = i + 1;
+                    let mut cnt = 0;
+                    while k < bytes.len() && cnt < 3 && (b'0'..=b'7').contains(&bytes[k]) {
+                        val = (val << 3) + (bytes[k] - b'0') as u32;
+                        k += 1;
+                        cnt += 1;
+                    }
+                    out.push((val & 0xFF) as u8);
+                    i = k;
+                }
+                other => { out.push(other); i += 2; }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn read_annotation_title(conv_id: &str) -> Option<String> {
+    let trimmed_id = conv_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    let home = std::env::var("USERPROFILE").ok()?;
+    let path = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("annotations")
+        .join(format!("{trimmed_id}.pbtxt"));
+    let text = fs::read_to_string(&path).ok()?;
+    let idx = text.find("title:")?;
+    let after = text[idx + "title:".len()..].trim_start();
+    let after_quote = after.strip_prefix('"')?;
+    let mut raw = String::new();
+    let mut escaped = false;
+    for ch in after_quote.chars() {
+        if escaped {
+            raw.push('\\');
+            raw.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            raw.push(ch);
+        }
+    }
+    let clean = unescape_proto_text_string(&raw).trim().to_string();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn read_authoritative_conversation_title(conv_id: &str) -> Option<String> {
+    read_annotation_title(conv_id).or_else(|| read_conversation_summary_title(conv_id))
+}
+
+fn backfill_conversation_titles_from_disk(db: &UsageDatabase) {
+    let Ok(home) = std::env::var("USERPROFILE") else {
+        return;
+    };
+    let agy_dir = PathBuf::from(home).join(".gemini").join("antigravity");
+    let mut map: HashMap<String, String> = HashMap::new();
+
+    let db_path = agy_dir.join("conversation_summaries.db");
+    if db_path.is_file() {
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        let cid = row.0.trim().to_string();
+                        let t = row.1.trim().to_string();
+                        if !cid.is_empty() && !t.is_empty() {
+                            map.insert(cid, t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ann_dir = agy_dir.join("annotations");
+    if let Ok(entries) = fs::read_dir(&ann_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("pbtxt") {
+                if let Some(cid) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(title) = read_annotation_title(cid) {
+                        map.insert(cid.to_string(), title);
+                    }
+                }
+            }
+        }
+    }
+
+    for (cid, title) in map {
+        db.sync_conversation_title(&cid, &title);
+    }
 }
 
 fn read_conversation_summary_title(conv_id: &str) -> Option<String> {
@@ -1733,12 +1879,15 @@ fn read_first_transcript_prompt_title(transcript_path: &Path) -> Option<String> 
         let Some(content) = val.get("content").and_then(|v| v.as_str()) else {
             continue;
         };
+        let src = val.get("source").and_then(|v| v.as_str()).unwrap_or("");
+        let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let is_user = src == "USER" || src == "USER_EXPLICIT" || ty == "USER_INPUT";
+        if !is_user {
+            continue;
+        }
         let req_opt = extract_tag_inner(content, "<USER_REQUEST>", "</USER_REQUEST>").or_else(|| {
-            let src = val.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let is_user = src == "USER" || src == "USER_EXPLICIT" || ty == "USER_INPUT";
             let c = content.trim();
-            if is_user && !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
+            if !c.is_empty() && !c.starts_with("The following is a <SYSTEM_MESSAGE>") {
                 Some(c)
             } else {
                 None

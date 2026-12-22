@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.7.6 on macOS.
+/// Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.8.0 on macOS.
 /// Receives automatic events from the Companion Browser Extension (Gemini Web / Google One)
 /// and runtime endpoint bridges from Antigravity 2.0 hooks.
 @MainActor
@@ -18,6 +18,8 @@ final class IngestServer: ObservableObject {
     private weak var geminiService: GeminiService?
     private weak var agyService: AntigravityService?
     private weak var chatgptService: ChatGptService?
+    private weak var aiStudioService: AiStudioService?
+    private weak var webAiService: WebAiService?
     private weak var db: UsageDatabase?
 
     struct IngestPayload: Decodable {
@@ -51,10 +53,14 @@ final class IngestServer: ObservableObject {
         claudeService: UsageService,
         geminiService: GeminiService,
         agyService: AntigravityService,
-        chatgptService: ChatGptService
+        chatgptService: ChatGptService,
+        aiStudioService: AiStudioService,
+        webAiService: WebAiService
     ) {
         guard !running else { return }
         self.chatgptService = chatgptService
+        self.aiStudioService = aiStudioService
+        self.webAiService = webAiService
         self.db = db
         self.claudeService = claudeService
         self.geminiService = geminiService
@@ -82,9 +88,9 @@ final class IngestServer: ObservableObject {
 
     /// Rebuilds the listener (used after system wake).
     func restart() {
-        guard let db, let claudeService, let geminiService, let agyService, let chatgptService else { return }
+        guard let db, let claudeService, let geminiService, let agyService, let chatgptService, let aiStudioService, let webAiService else { return }
         stop()
-        start(db: db, claudeService: claudeService, geminiService: geminiService, agyService: agyService, chatgptService: chatgptService)
+        start(db: db, claudeService: claudeService, geminiService: geminiService, agyService: agyService, chatgptService: chatgptService, aiStudioService: aiStudioService, webAiService: webAiService)
     }
 
     /// Thread-safe generation counter: a loop exits as soon as it is no longer current.
@@ -226,7 +232,7 @@ final class IngestServer: ObservableObject {
             Self.writeResponse(
                 fd: fd,
                 status: "200 OK",
-                body: #"{"status":"ok","app":"UsageFollow","version":"2.7.6","extension_version":"2.7.6","platform":"macos"}"#
+                body: #"{"status":"ok","app":"UsageFollow","version":"2.8.0","extension_version":"2.8.0","platform":"macos"}"#
             )
             return
         }
@@ -300,6 +306,34 @@ final class IngestServer: ObservableObject {
                 conversationTitle: p.conversation_title,
                 promptContent: p.prompt_content,
                 surface: p.surface ?? "Web (ChatGPT)"
+            )
+        } else if provider.caseInsensitiveCompare("AI Studio") == .orderedSame {
+            aiStudioService?.ingestWebEvent(
+                accountEmail: p.account_email,
+                model: p.model,
+                effort: p.effort,
+                scope: p.scope,
+                conversationId: p.conversation_id,
+                conversationTitle: p.conversation_title,
+                promptContent: p.prompt_content,
+                surface: p.surface,
+                usedPercent: p.five_hour_percent,
+                rpdUsed: p.prompt_count_5h,
+                rpdLimit: p.prompt_count_7d
+            )
+        } else if WebAiService.matches(provider) {
+            webAiService?.ingestWebEvent(
+                provider: provider,
+                model: p.model,
+                effort: p.effort,
+                scope: p.scope,
+                conversationId: p.conversation_id,
+                conversationTitle: p.conversation_title,
+                promptContent: p.prompt_content,
+                surface: p.surface,
+                limitHit: p.limit_hit ?? false,
+                limitMessage: p.limit_message,
+                percent: p.five_hour_percent
             )
         } else if provider.caseInsensitiveCompare("Antigravity") == .orderedSame {
             agyService?.ingestHookEvent(

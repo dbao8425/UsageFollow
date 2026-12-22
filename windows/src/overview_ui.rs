@@ -34,7 +34,13 @@ pub fn provider_color_ov(provider: &str) -> Color {
         "Claude" => Color::rgb(217, 92, 48),
         "Antigravity" => Color::rgb(128, 120, 222),
         "Gemini" => Color::rgb(56, 138, 222),
+        "AI Studio" => Color::rgb(42, 122, 240),
         "ChatGPT" => Color::rgb(28, 158, 117),
+        "Perplexity" => Color::rgb(31, 168, 173),
+        "Grok" => Color::rgb(140, 148, 168),
+        "Poe" => Color::rgb(117, 97, 230),
+        "DeepSeek" => Color::rgb(61, 115, 242),
+        "Qwen" => Color::rgb(112, 89, 235),
         _ => Color::rgb(130, 135, 145),
     }
 }
