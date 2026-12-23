@@ -753,6 +753,8 @@ impl Component for MainWindow {
         let snapshot = read_snapshot(&input.services, HistoryFilter::All, DeviceFilter::AllDevices);
         let saved_client_id = input.services.sync.get_saved_client_id();
         let saved_device_name = snapshot.sync.device_name.clone();
+        let saved_aistudio_project = snapshot.aistudio.project_id.clone();
+        let saved_aistudio_limit = snapshot.aistudio.daily_limit.to_string();
 
         Self {
             services: input.services.clone(),
@@ -773,8 +775,8 @@ impl Component for MainWindow {
             gemini_email: String::new(),
             gemini_api_key: String::new(),
             gemini_notice: None,
-            aistudio_project: snapshot.aistudio.project_id.clone(),
-            aistudio_limit: snapshot.aistudio.daily_limit.to_string(),
+            aistudio_project: saved_aistudio_project,
+            aistudio_limit: saved_aistudio_limit,
             aistudio_notice: None,
             busy_aistudio: false,
             _bg_aistudio: None,
@@ -1124,7 +1126,7 @@ impl Component for MainWindow {
             WinMsg::AiStudioLogout => {
                 self.services.aistudio.logout();
                 self.aistudio_notice = Some((false, "Đã ngắt kết nối Google Cloud.".to_string()));
-                self.refresh_snapshot();
+                self.reload_snapshot();
             }
             WinMsg::AiStudioRefresh => {
                 if !self.busy_aistudio {
@@ -1142,7 +1144,7 @@ impl Component for MainWindow {
                 if let Some(n) = notice {
                     self.aistudio_notice = Some(n);
                 }
-                self.refresh_snapshot();
+                self.reload_snapshot();
                 if self.aistudio_project.is_empty() && !self.snapshot.aistudio.project_id.is_empty() {
                     self.aistudio_project = self.snapshot.aistudio.project_id.clone();
                 }
