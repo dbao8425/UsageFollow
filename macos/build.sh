@@ -17,8 +17,8 @@ cat > $APP/Contents/Info.plist <<PL
 <key>CFBundleExecutable</key><string>UsageFollow</string>
 <key>CFBundleIdentifier</key><string>com.local.UsageFollow</string>
 <key>CFBundleName</key><string>Usage Follow</string>
-<key>CFBundleShortVersionString</key><string>2.8.0</string>
-<key>CFBundleVersion</key><string>2.8.0</string>
+<key>CFBundleShortVersionString</key><string>2.8.1</string>
+<key>CFBundleVersion</key><string>2.8.1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSUIElement</key><true/>

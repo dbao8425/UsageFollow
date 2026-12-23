@@ -2,7 +2,7 @@
 ; Creates a clean installer with desktop icon, Start Menu shortcuts, and autostart support.
 
 #define MyAppName "Usage Follow"
-#define MyAppVersion "2.8.0"
+#define MyAppVersion "2.8.1"
 #define MyAppPublisher "UsageFollow"
 #define MyAppExeName "UsageFollow.exe"
 
@@ -14,7 +14,7 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\UsageFollow
 DefaultGroupName={#MyAppName}
 OutputDir=dist
-OutputBaseFilename=UsageFollow_Setup_v2.8.0
+OutputBaseFilename=UsageFollow_Setup_v2.8.1
 SetupIconFile=app_icon.ico
 Compression=lzma2/ultra
 SolidCompression=yes

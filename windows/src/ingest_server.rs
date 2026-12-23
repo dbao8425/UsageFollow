@@ -166,7 +166,7 @@ fn handle_client(
             &mut stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","app":"UsageFollow","version":"2.8.0","extension_version":"2.8.0"}"#,
+            r#"{"status":"ok","app":"UsageFollow","version":"2.8.1","extension_version":"2.8.1"}"#,
         );
         return;
     }

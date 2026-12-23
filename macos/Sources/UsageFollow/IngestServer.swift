@@ -232,7 +232,7 @@ final class IngestServer: ObservableObject {
             Self.writeResponse(
                 fd: fd,
                 status: "200 OK",
-                body: #"{"status":"ok","app":"UsageFollow","version":"2.8.0","extension_version":"2.8.0","platform":"macos"}"#
+                body: #"{"status":"ok","app":"UsageFollow","version":"2.8.1","extension_version":"2.8.1","platform":"macos"}"#
             )
             return
         }

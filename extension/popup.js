@@ -37,8 +37,7 @@ const PRIMARY_PROVIDERS = [
     url: "https://chatgpt.com/",
     hostMatches: ["chatgpt.com", "chat.openai.com"],
     innerColor: "#7ae6c2",
-    outerColor: "#0f8f6b",
-    templateIcon: true
+    outerColor: "#0f8f6b"
   }
 ];
 
@@ -81,6 +80,9 @@ const WEB_AI_PROVIDERS = [
   }
 ];
 
+const ALL_PROVIDERS = [...PRIMARY_PROVIDERS, ...WEB_AI_PROVIDERS];
+const PROVIDER_BY_ID = new Map(ALL_PROVIDERS.map((p) => [p.id, p]));
+
 let cachedState = {
   showOverlay: true,
   accountUsage: {},
@@ -91,32 +93,24 @@ let cachedState = {
   lastSyncAt: null,
   lastHeartbeatAt: null,
   lastSyncOk: null,
-  lastAccount: null,
   lastModel: null,
   lastEffort: null,
   lastError: null
 };
 let selectedAccountKey = null;
 let autoSyncTriggeredOnOpen = false;
-let openTabMap = new Map(); // providerId -> tab
-let activeTabName = "overview";
+let openTabMap = new Map();
 
 function getManifestVersion() {
   return (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "2.8.0";
 }
 
-function setActiveTab(name) {
-  activeTabName = name === "gemini" ? "gemini" : "overview";
-  const tabOverview = document.getElementById("tabOverview");
-  const tabGemini = document.getElementById("tabGemini");
-  const panelOverview = document.getElementById("panelOverview");
-  const panelGemini = document.getElementById("panelGemini");
-
-  const isGemini = activeTabName === "gemini";
-  tabOverview.setAttribute("aria-selected", String(!isGemini));
-  tabGemini.setAttribute("aria-selected", String(isGemini));
-  panelOverview.hidden = isGemini;
-  panelGemini.hidden = !isGemini;
+function showView(name) {
+  const home = document.getElementById("viewHome");
+  const gemini = document.getElementById("viewGemini");
+  const isGemini = name === "gemini";
+  home.hidden = isGemini;
+  gemini.hidden = !isGemini;
 }
 
 function renderReloadBanner(pendingVersion) {
@@ -140,9 +134,13 @@ async function checkHealth() {
     const res = await fetch(HEALTH_URL, { cache: "no-store" });
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      const appVer = data && typeof data.version === "string" ? data.version.trim() : "";
       pillEl.className = "conn-pill ok";
-      connEl.textContent = appVer ? `Đã kết nối v${appVer}` : "Đã kết nối";
+      connEl.textContent = "Đã kết nối";
+      const appVer = data && typeof data.version === "string" ? data.version.trim() : "";
+      pillEl.title = appVer
+        ? `Đã kết nối Usage Follow v${appVer} (127.0.0.1:47821)`
+        : "Đã kết nối Usage Follow (127.0.0.1:47821)";
+
       const remoteExtVer =
         data && typeof data.extension_version === "string"
           ? data.extension_version.trim()
@@ -157,7 +155,7 @@ async function checkHealth() {
     }
   } catch {
     pillEl.className = "conn-pill err";
-    connEl.textContent = "Chưa mở app";
+    connEl.textContent = "Ngoại tuyến";
   }
 }
 
@@ -165,11 +163,10 @@ async function refreshOpenTabs() {
   const map = new Map();
   try {
     const tabs = await chrome.tabs.query({});
-    const allProviders = [...PRIMARY_PROVIDERS, ...WEB_AI_PROVIDERS];
     for (const tab of tabs) {
       if (!tab.url) continue;
       const lower = tab.url.toLowerCase();
-      for (const p of allProviders) {
+      for (const p of ALL_PROVIDERS) {
         if (p.hostMatches.some((h) => lower.includes(h))) {
           const existing = map.get(p.id);
           if (!existing || tab.active) {
@@ -181,9 +178,9 @@ async function refreshOpenTabs() {
   } catch (_) {}
   openTabMap = map;
 
-  const badge = document.getElementById("activeTabsBadge");
-  if (badge) {
-    badge.textContent = map.size > 0 ? `${map.size} đang mở` : "9 AI";
+  const hintEl = document.getElementById("openCountHint");
+  if (hintEl) {
+    hintEl.textContent = map.size > 0 ? `${map.size} tab AI đang mở` : "5h trong · 7d ngoài";
   }
 }
 
@@ -208,10 +205,10 @@ function ringColor(pct, baseColor, isOuter) {
   return baseColor;
 }
 
-function buildDualRingHtml({ icon, label, innerPct, outerPct, innerColor, outerColor, size = 44, templateIcon = false }) {
-  const strokeW = size >= 52 ? 3.8 : 3.2;
+function buildDualRingHtml({ icon, label, innerPct, outerPct, innerColor, outerColor, size = 44 }) {
+  const strokeW = size >= 56 ? 4.0 : 3.2;
   const rOuter = (size - strokeW) / 2;
-  const rInner = rOuter - strokeW - 1.6;
+  const rInner = rOuter - strokeW - 1.8;
   const cOuter = 2 * Math.PI * rOuter;
   const cInner = 2 * Math.PI * rInner;
 
@@ -226,20 +223,20 @@ function buildDualRingHtml({ icon, label, innerPct, outerPct, innerColor, outerC
 
   return `
     <svg class="ring-svg" viewBox="0 0 ${size} ${size}" aria-hidden="true">
-      <circle cx="${cx}" cy="${cx}" r="${rOuter.toFixed(2)}" fill="none" stroke="var(--track-ring-outer)" stroke-width="${strokeW}" />
+      <circle cx="${cx}" cy="${cx}" r="${rOuter.toFixed(2)}" fill="none" stroke="var(--ring-outer-track)" stroke-width="${strokeW}" />
       ${
         hasOuter
           ? `<circle cx="${cx}" cy="${cx}" r="${rOuter.toFixed(2)}" fill="none" stroke="${outerStroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-dasharray="${cOuter.toFixed(2)}" stroke-dashoffset="${(cOuter * (1 - outerProg)).toFixed(2)}" />`
           : ""
       }
-      <circle cx="${cx}" cy="${cx}" r="${rInner.toFixed(2)}" fill="none" stroke="var(--track-ring-inner)" stroke-width="${strokeW}" />
+      <circle cx="${cx}" cy="${cx}" r="${rInner.toFixed(2)}" fill="none" stroke="var(--ring-inner-track)" stroke-width="${strokeW}" />
       ${
         hasInner
           ? `<circle cx="${cx}" cy="${cx}" r="${rInner.toFixed(2)}" fill="none" stroke="${innerStroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-dasharray="${cInner.toFixed(2)}" stroke-dashoffset="${(cInner * (1 - innerProg)).toFixed(2)}" />`
           : ""
       }
     </svg>
-    <img class="ring-logo${templateIcon ? " icon-template" : ""}" src="${UFUsageMath.escapeHtml(icon)}" alt="${UFUsageMath.escapeHtml(label)}" />
+    <img class="ring-logo" src="${UFUsageMath.escapeHtml(icon)}" alt="${UFUsageMath.escapeHtml(label)}" />
   `;
 }
 
@@ -253,25 +250,18 @@ function formatCompactPct(val) {
   return val >= 10 || Number.isInteger(val) ? `${Math.round(val)}%` : `${val.toFixed(1)}%`;
 }
 
-function renderOverview() {
+function renderHome() {
   const now = Date.now();
   const primaryGrid = document.getElementById("primaryGrid");
-  const webGrid = document.getElementById("webGrid");
-  if (!primaryGrid || !webGrid) return;
+  const webDock = document.getElementById("webDock");
+  if (!primaryGrid || !webDock) return;
 
   const geminiEntry =
     (cachedState.accountUsage && cachedState.accountUsage[selectedAccountKey]) || null;
   const geminiStats = UFUsageMath.computeWindowStats(geminiEntry, now);
   const activity = cachedState.providerActivity || {};
 
-  // Update Gemini tab badge
-  const geminiTabBadge = document.getElementById("geminiTabBadge");
-  if (geminiTabBadge) {
-    const g5 = formatCompactPct(geminiStats.five_hour_percent);
-    geminiTabBadge.textContent = g5 || `${geminiStats.prompt_count_5h} lượt`;
-  }
-
-  // Render Primary 4 AI Tiles
+  // Render Primary 4 AI Bento Tiles
   primaryGrid.innerHTML = "";
   for (const p of PRIMARY_PROVIDERS) {
     const act = activity[p.id] || null;
@@ -279,8 +269,9 @@ function renderOverview() {
 
     let innerPct = null;
     let outerPct = null;
-    let mainVal = "Sẵn sàng";
-    let subText = isOpen ? "Đang mở trên Chrome" : "Bấm để mở";
+    let statText = "Sẵn sàng";
+    let statMuted = true;
+    let subText = isOpen ? "Đang mở" : "Bấm để mở";
     let severityClass = "";
 
     if (p.id === "Gemini") {
@@ -288,8 +279,19 @@ function renderOverview() {
       outerPct = geminiStats.seven_day_percent;
       const p5 = formatCompactPct(innerPct);
       const p7 = formatCompactPct(outerPct);
-      mainVal = p5 ? `${p5} · 5h` : `${geminiStats.prompt_count_5h} lượt`;
-      subText = p7 ? `Tuần: ${p7}` : isOpen ? "Xem chi tiết Gemini" : "Chờ đồng bộ /usage";
+      if (p5) {
+        statText = p5;
+        statMuted = false;
+        subText = p7 ? `Tuần ${p7}` : `${geminiStats.prompt_count_5h} lượt · 5h`;
+      } else if (geminiStats.prompt_count_5h > 0) {
+        statText = `${geminiStats.prompt_count_5h} lượt`;
+        statMuted = false;
+        subText = "Chờ đồng bộ /usage";
+      } else {
+        statText = "Chi tiết";
+        statMuted = true;
+        subText = "Bấm xem /usage";
+      }
       const maxPct = Math.max(innerPct ?? 0, outerPct ?? 0);
       if (maxPct >= 95 || geminiStats.is_limit_active) severityClass = "crit";
       else if (maxPct >= 80) severityClass = "warn";
@@ -298,40 +300,46 @@ function renderOverview() {
       outerPct = act && typeof act.seven_day_percent === "number" ? act.seven_day_percent : null;
       const p5 = formatCompactPct(innerPct);
       const p7 = formatCompactPct(outerPct);
-      mainVal = p5 ? `${p5} · 5h` : isOpen ? "Đang theo dõi" : "Chưa đồng bộ";
-      subText = p7 ? `Tuần: ${p7}` : act && act.account_email ? act.account_email : isOpen ? "claude.ai đang mở" : "Mở claude.ai";
+      if (p5) {
+        statText = p5;
+        statMuted = false;
+        subText = p7 ? `Tuần ${p7}` : "Phiên 5 giờ";
+      } else {
+        statText = isOpen ? "Đang mở" : "Chưa sync";
+        statMuted = true;
+        subText = isOpen ? "claude.ai" : "Mở claude.ai";
+      }
       const maxPct = Math.max(innerPct ?? 0, outerPct ?? 0);
       if (maxPct >= 95) severityClass = "crit";
       else if (maxPct >= 80) severityClass = "warn";
     } else {
-      // AI Studio & ChatGPT
       const count24h = countRecentPrompts(act, now);
       innerPct = act && typeof act.five_hour_percent === "number" ? act.five_hour_percent : null;
       outerPct = act && typeof act.seven_day_percent === "number" ? act.seven_day_percent : null;
       const p5 = formatCompactPct(innerPct);
-      if (p.id === "AI Studio" && act && typeof act.rpd_used === "number" && typeof act.rpd_limit === "number" && act.rpd_limit > 0) {
-        mainVal = `${act.rpd_used}/${act.rpd_limit} RPD`;
-      } else if (p5) {
-        mainVal = `${p5} · ${count24h} lượt`;
+      if (p5) {
+        statText = p5;
+        statMuted = false;
+        subText = count24h > 0 ? `${count24h} lượt hôm nay` : (act && act.model) || p.label;
       } else if (count24h > 0) {
-        mainVal = `${count24h} lượt (24h)`;
+        statText = `${count24h} lượt`;
+        statMuted = false;
+        subText = (act && act.model) || "24 giờ qua";
       } else {
-        mainVal = isOpen ? "Đang theo dõi" : "Sẵn sàng";
+        statText = isOpen ? "Đang mở" : "Sẵn sàng";
+        statMuted = true;
+        subText = (act && act.limit_message) || (isOpen ? "Tự bắt prompt" : `Mở ${p.label}`);
       }
-      subText =
-        (act && act.limit_message) ||
-        (act && act.model) ||
-        (isOpen ? "Đang mở trên Chrome" : `Mở ${p.label}`);
-      if ((act && act.limit_hit) || (innerPct ?? 0) >= 95) severityClass = "crit";
-      else if ((innerPct ?? 0) >= 80) severityClass = "warn";
+      if (act && act.limit_hit) severityClass = "crit";
     }
 
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `ai-tile ${severityClass}`.trim();
-    btn.title = p.id === "Gemini" ? "Xem chi tiết Gemini Web" : `Mở hoặc chuyển tới ${p.label}`;
-    btn.innerHTML = `
-      <div class="ring-wrap">
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = `bento-tile ${severityClass}`.trim();
+    tile.title = p.id === "Gemini" ? "Mở chi tiết & cài đặt Gemini Web" : `Mở hoặc chuyển tới ${p.label}`;
+    tile.innerHTML = `
+      ${p.id === "Gemini" ? '<span class="tile-chevron" aria-hidden="true">›</span>' : ""}
+      <div class="ring-box">
         ${buildDualRingHtml({
           icon: p.icon,
           label: p.label,
@@ -339,112 +347,109 @@ function renderOverview() {
           outerPct,
           innerColor: p.innerColor,
           outerColor: p.outerColor,
-          size: 44,
-          templateIcon: Boolean(p.templateIcon)
+          size: 44
         })}
       </div>
-      <div class="tile-meta">
-        <div class="tile-name-row">
+      <div class="tile-body">
+        <div class="tile-head">
           <span class="tile-name">${UFUsageMath.escapeHtml(p.label)}</span>
-          ${isOpen ? '<span class="live-dot" title="Tab đang mở"></span>' : ""}
+          ${isOpen ? '<span class="open-dot" title="Tab đang mở"></span>' : ""}
         </div>
-        <div class="tile-val">${UFUsageMath.escapeHtml(mainVal)}</div>
+        <div class="tile-stat ${statMuted ? "muted" : ""}">${UFUsageMath.escapeHtml(statText)}</div>
         <div class="tile-sub">${UFUsageMath.escapeHtml(subText)}</div>
       </div>
     `;
-    btn.addEventListener("click", () => {
+    tile.addEventListener("click", () => {
       if (p.id === "Gemini") {
-        setActiveTab("gemini");
+        showView("gemini");
       } else {
         openOrFocusProvider(p);
       }
     });
-    primaryGrid.appendChild(btn);
+    primaryGrid.appendChild(tile);
   }
 
-  // Render Group 2: 5 Web AI Chips
-  webGrid.innerHTML = "";
+  // Render Unified Glass Dock for 5 Web AI Providers
+  webDock.innerHTML = "";
   for (const p of WEB_AI_PROVIDERS) {
     const act = activity[p.id] || null;
     const isOpen = openTabMap.has(p.id);
     const count24h = countRecentPrompts(act, now);
     const limitHit = Boolean(act && act.limit_hit);
 
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = `web-chip ${limitHit ? "warn" : ""}`.trim();
-    chip.title = act && act.limit_message
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `dock-item ${isOpen ? "is-open" : ""} ${limitHit ? "is-limit" : ""}`.trim();
+    item.title = act && act.limit_message
       ? `${p.label}: ${act.limit_message}`
       : isOpen
-        ? `Chuyển tới tab ${p.label}`
+        ? `Chuyển tới tab ${p.label} (${count24h} lượt hôm nay)`
         : `Mở ${p.label}`;
 
-    const dotHtml = limitHit
-      ? '<span class="web-chip-dot limit" title="Chạm giới hạn"></span>'
-      : isOpen
-        ? '<span class="web-chip-dot" title="Tab đang mở"></span>'
+    const badgeHtml = limitHit
+      ? '<span class="dock-badge limit" title="Chạm giới hạn">!</span>'
+      : count24h > 0
+        ? `<span class="dock-badge">${count24h > 99 ? "99+" : count24h}</span>`
         : "";
 
-    chip.innerHTML = `
-      ${dotHtml}
-      <img class="web-chip-icon ${p.templateIcon ? "icon-template" : ""}" src="${UFUsageMath.escapeHtml(p.icon)}" alt="${UFUsageMath.escapeHtml(p.label)}" />
-      <span class="web-chip-name">${UFUsageMath.escapeHtml(p.label)}</span>
-      <span class="web-chip-count ${count24h > 0 ? "active" : ""}">${count24h > 0 ? `${count24h} lượt` : isOpen ? "Mở" : "—"}</span>
+    item.innerHTML = `
+      <div class="dock-icon-wrap">
+        <img class="dock-icon ${p.templateIcon ? "icon-template" : ""}" src="${UFUsageMath.escapeHtml(p.icon)}" alt="${UFUsageMath.escapeHtml(p.label)}" />
+        ${badgeHtml}
+        ${isOpen ? '<span class="dock-live-dot" title="Tab đang mở"></span>' : ""}
+      </div>
+      <span class="dock-name">${UFUsageMath.escapeHtml(p.label)}</span>
     `;
-    chip.addEventListener("click", () => openOrFocusProvider(p));
-    webGrid.appendChild(chip);
+    item.addEventListener("click", () => openOrFocusProvider(p));
+    webDock.appendChild(item);
   }
 
-  renderGlobalActivity();
+  renderActivityCard();
 }
 
-function renderGlobalActivity() {
-  const titleEl = document.getElementById("globalActivityTitle");
-  const subEl = document.getElementById("globalActivitySub");
-  if (!titleEl || !subEl) return;
+function renderActivityCard() {
+  const iconEl = document.getElementById("activityIcon");
+  const titleEl = document.getElementById("activityTitle");
+  const subEl = document.getElementById("activitySub");
+  if (!iconEl || !titleEl || !subEl) return;
 
   const ev = cachedState.lastGlobalEvent;
   const usageRes = cachedState.lastUsageSyncResult;
   const usageNote = usageRes
-    ? `/usage: ${usageRes.ok ? `OK (${usageRes.method || "auto"})` : `chưa lấy được (${usageRes.reason || "?"})`} lúc ${new Date(usageRes.at).toLocaleTimeString()}`
+    ? `/usage ${usageRes.ok ? "OK" : "chưa lấy"} · ${new Date(usageRes.at).toLocaleTimeString()}`
     : "";
 
   if (ev && ev.provider) {
+    const meta = PROVIDER_BY_ID.get(ev.provider);
+    iconEl.src = meta ? meta.icon : "icons/providers/gemini.png";
+    iconEl.className = `activity-icon ${meta && meta.templateIcon ? "icon-template" : ""}`.trim();
+
     if (ev.ok === false) {
-      titleEl.textContent = `Lỗi đồng bộ ${ev.provider} (${ev.timeStr || ""})`;
-      subEl.textContent = ev.error || "Chưa kết nối được Usage Follow.";
+      titleEl.textContent = `Lỗi đồng bộ ${ev.provider}`;
+      subEl.textContent = ev.error || "Chưa kết nối được ứng dụng Usage Follow";
     } else {
       const modelPart = ev.model && ev.model !== ev.provider ? ` · ${ev.model}` : "";
-      const effortPart = ev.effort && ev.effort !== "Auto" && ev.effort !== "Standard" ? ` (${ev.effort})` : "";
-      titleEl.textContent = `${ev.provider}${modelPart}${effortPart}`;
-      const timePart = ev.timeStr ? `Đồng bộ lúc ${ev.timeStr}` : "Đã đồng bộ";
+      titleEl.textContent = `${ev.provider}${modelPart}`;
+      const timePart = ev.timeStr ? `Lúc ${ev.timeStr}` : "Đã đồng bộ";
       subEl.textContent = usageNote ? `${timePart} · ${usageNote}` : timePart;
     }
     return;
   }
 
+  iconEl.src = "icons/providers/gemini.png";
+  iconEl.className = "activity-icon";
   if (cachedState.lastSyncAt) {
     titleEl.textContent =
       cachedState.lastSyncOk === false
-        ? `Lỗi đồng bộ (${cachedState.lastHeartbeatAt || cachedState.lastSyncAt})`
-        : `Gemini · ${cachedState.lastModel || "Gemini"} (${cachedState.lastEffort || "Auto"})`;
+        ? "Lỗi gửi dữ liệu về Usage Follow"
+        : `Gemini · ${cachedState.lastModel || "Gemini"}`;
     subEl.textContent =
       cachedState.lastSyncOk === false
-        ? cachedState.lastError || "Không xác định"
-        : `Prompt lúc ${cachedState.lastSyncAt}${usageNote ? ` · ${usageNote}` : ""}`;
-  } else if (cachedState.lastHeartbeatAt) {
-    titleEl.textContent =
-      cachedState.lastSyncOk === false
-        ? `Chưa gửi được về Usage Follow`
-        : `Đã đồng bộ lúc ${cachedState.lastHeartbeatAt}`;
-    subEl.textContent =
-      cachedState.lastSyncOk === false
-        ? cachedState.lastError || "Hãy mở ứng dụng Usage Follow."
-        : usageNote || "Đang lắng nghe 9 nền tảng AI Web.";
+        ? cachedState.lastError || "Hãy mở ứng dụng Usage Follow"
+        : `Lúc ${cachedState.lastSyncAt}${usageNote ? ` · ${usageNote}` : ""}`;
   } else {
     titleEl.textContent = "Sẵn sàng đồng bộ 9 AI Web";
-    subEl.textContent =
-      usageNote || "Mở Gemini, AI Studio, Claude, ChatGPT hoặc 5 AI Web mở rộng để theo dõi.";
+    subEl.textContent = usageNote || "Tự động ghi nhận khi bạn chat trên trình duyệt";
   }
 }
 
@@ -470,7 +475,7 @@ function populateAccountSelect(accountUsage, activeKey) {
   }
 }
 
-function renderGeminiStats() {
+function renderGeminiDetail() {
   const now = Date.now();
   const entry =
     (cachedState.accountUsage && cachedState.accountUsage[selectedAccountKey]) || null;
@@ -488,26 +493,12 @@ function renderGeminiStats() {
       outerPct: stats.seven_day_percent,
       innerColor: "#80d1ff",
       outerColor: "#2470e0",
-      size: 54
+      size: 60
     });
   }
 
-  const fmt5h = UFUsageMath.formatPercent(stats.five_hour_percent);
-  const fmt7d = UFUsageMath.formatPercent(stats.seven_day_percent);
-
-  const heroPct5h = document.getElementById("heroPct5h");
-  if (heroPct5h) {
-    heroPct5h.textContent = fmt5h;
-    heroPct5h.className = `hero-stat-val text-${lvl5h}`;
-  }
-  const heroPct7d = document.getElementById("heroPct7d");
-  if (heroPct7d) {
-    heroPct7d.textContent = fmt7d;
-    heroPct7d.className = `hero-stat-val text-${lvl7d}`;
-  }
-
   const pct5hEl = document.getElementById("pct5h");
-  pct5hEl.textContent = fmt5h;
+  pct5hEl.textContent = UFUsageMath.formatPercent(stats.five_hour_percent);
   pct5hEl.className = `metric-val text-${lvl5h}`;
   document.getElementById("cnt5h").textContent = `(${stats.prompt_count_5h} lượt)`;
 
@@ -518,7 +509,7 @@ function renderGeminiStats() {
     stats.five_hour_reset_text || "Mở gemini.google.com/usage để lấy % thực";
 
   const pct7dEl = document.getElementById("pct7d");
-  pct7dEl.textContent = fmt7d;
+  pct7dEl.textContent = UFUsageMath.formatPercent(stats.seven_day_percent);
   pct7dEl.className = `metric-val text-${lvl7d}`;
   document.getElementById("cnt7d").textContent = `(${stats.prompt_count_7d} lượt)`;
 
@@ -548,7 +539,6 @@ async function loadState() {
     "lastSyncAt",
     "lastHeartbeatAt",
     "lastSyncOk",
-    "lastAccount",
     "lastModel",
     "lastEffort",
     "lastError",
@@ -557,7 +547,7 @@ async function loadState() {
   ]);
 
   const verEl = document.getElementById("versionBadge");
-  if (verEl) verEl.textContent = `v${getManifestVersion()}`;
+  if (verEl) verEl.textContent = getManifestVersion();
 
   renderReloadBanner(data.pendingManualReloadVersion || null);
 
@@ -571,7 +561,6 @@ async function loadState() {
     lastSyncAt: data.lastSyncAt || null,
     lastHeartbeatAt: data.lastHeartbeatAt || null,
     lastSyncOk: data.lastSyncOk,
-    lastAccount: data.lastAccount || null,
     lastModel: data.lastModel || null,
     lastEffort: data.lastEffort || null,
     lastError: data.lastError || null
@@ -581,8 +570,8 @@ async function loadState() {
 
   populateAccountSelect(cachedState.accountUsage, cachedState.activeAccountKey);
   await refreshOpenTabs();
-  renderGeminiStats();
-  renderOverview();
+  renderGeminiDetail();
+  renderHome();
 
   if (!autoSyncTriggeredOnOpen) {
     autoSyncTriggeredOnOpen = true;
@@ -618,20 +607,26 @@ async function sendBg(message) {
 }
 
 async function runManualSync() {
+  const spinBtn = document.getElementById("headerSyncBtn");
+  if (spinBtn) spinBtn.classList.add("spinning");
   setActionFeedback("Đang đồng bộ về Usage Follow...");
-  await sendBg({
-    type: "GEMINI_TRIGGER_USAGE_SYNC",
-    force: true,
-    accountKey: selectedAccountKey || "default"
-  });
-  const res = await sendBg({ type: "GEMINI_SYNC_HEARTBEAT" });
-  await checkHealth();
-  await loadState();
-  setActionFeedback(
-    res && res.ok
-      ? "Đã đồng bộ thành công về Usage Follow."
-      : "Chưa kết nối được Usage Follow."
-  );
+  try {
+    await sendBg({
+      type: "GEMINI_TRIGGER_USAGE_SYNC",
+      force: true,
+      accountKey: selectedAccountKey || "default"
+    });
+    const res = await sendBg({ type: "GEMINI_SYNC_HEARTBEAT" });
+    await checkHealth();
+    await loadState();
+    setActionFeedback(
+      res && res.ok
+        ? "Đã đồng bộ thành công về Usage Follow."
+        : "Chưa kết nối được Usage Follow."
+    );
+  } finally {
+    if (spinBtn) spinBtn.classList.remove("spinning");
+  }
 }
 
 async function resolveUsageUrlForSelectedAccount() {
@@ -661,14 +656,15 @@ async function resolveUsageUrlForSelectedAccount() {
   return "https://gemini.google.com/usage";
 }
 
-document.getElementById("tabOverview").addEventListener("click", () => setActiveTab("overview"));
-document.getElementById("tabGemini").addEventListener("click", () => setActiveTab("gemini"));
+document.getElementById("backHomeBtn").addEventListener("click", () => showView("home"));
+document.getElementById("headerSyncBtn").addEventListener("click", runManualSync);
+document.getElementById("syncBtn").addEventListener("click", runManualSync);
 
 document.getElementById("accountSelect").addEventListener("change", (e) => {
   selectedAccountKey = e.target.value;
   chrome.storage.local.set({ activeAccountKey: selectedAccountKey });
-  renderGeminiStats();
-  renderOverview();
+  renderGeminiDetail();
+  renderHome();
 });
 
 document.getElementById("showOverlay").addEventListener("change", async (e) => {
@@ -682,9 +678,6 @@ document.getElementById("openUsageBtn").addEventListener("click", async () => {
   const url = await resolveUsageUrlForSelectedAccount();
   await chrome.tabs.create({ url });
 });
-
-document.getElementById("syncBtn").addEventListener("click", runManualSync);
-document.getElementById("quickSyncBtn").addEventListener("click", runManualSync);
 
 document.getElementById("openExtensionsBtn").addEventListener("click", async () => {
   await chrome.tabs.create({ url: "chrome://extensions" });

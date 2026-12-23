@@ -855,7 +855,7 @@ struct ControlCenterRootView: View {
     // MARK: - Top 1x4 Header Bar (No Logo: App Info + Update + Extension)
 
     private var topAppInfoRow: some View {
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.0"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 6) {

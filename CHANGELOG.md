@@ -4,6 +4,13 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.8.1] - 2026-12-23
+
+### Changed
+- Nâng số phiên bản lên **`v2.8.1`** (macOS, Windows & Browser Extension) để các máy đang chạy bản thử `v2.8.0` nhận tự động cập nhật (Auto-Updater) với toàn bộ bản hoàn thiện UX Control Center Liquid Glass, AI Studio Free Tier và giao diện Extension mới.
+
+---
+
 ## [2.8.0] - 2026-12-23
 
 ### Added
