@@ -4,17 +4,19 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
-## [2.8.0] - 2026-12-22
+## [2.8.0] - 2026-12-23
 
 ### Added
 - **Giao diện macOS 26 Control Center Liquid Glass không viền (`ControlCenterPanel.swift`)**:
-  - Thay `NSPopover` bằng `NSPanel` trong suốt không viền với lưới 4 cột chuẩn từng pixel theo đơn vị ô tròn (`68×68` / `146×68` / `146×146`), 2 vòng đồng tâm quanh logo (vòng trong **5h/RPD** nhạt hơn, vòng ngoài **1 tuần** đậm hơn), phóng mượt từ từng thẻ (`matchedGeometryEffect`), và chế độ **`Edit Controls`** hỗ trợ ẩn/hiện (`−`/`+`), kéo-thả sắp xếp vị trí và kéo cung góc resize real-time.
+  - Thay `NSPopover` bằng `NSPanel` trong suốt không viền với hiệu ứng kính `.glassEffect(.regular)` thuần, vùng đệm bóng mờ không cắt viền (`scrollClipDisabled`), hàng tiêu đề **`1×4`** trên cùng (`Usage Follow`, `Cập nhật`, `Extension`), lưới 4 cột chuẩn từng pixel theo đơn vị ô tròn (`68×68` / `146×68` / `146×146`), 2 vòng đồng tâm quanh logo (vòng trong **5h/RPD** nhạt hơn, vòng ngoài **1 tuần** đậm hơn), phóng mượt từ từng thẻ (`matchedGeometryEffect`), và chế độ **`Edit Controls`** hỗ trợ ẩn/hiện (`−`/`+`), kéo-thả sắp xếp vị trí và kéo cung góc resize real-time.
+  - **Thẻ Hoạt động (`2×2`)** thiết kế lại với biểu đồ 7 ngày thật từ SQLite (`T2..CN`), tổng lượt hôm nay, cuộc trò chuyện mới nhất kèm logo/% delta/thời gian tương đối và Top AI hôm nay.
+  - **Panel chi tiết chuẩn Apple HIG**: sub-card đóng vùng từng nhóm model, phân cấp tiêu đề đậm rõ, đồng nhất tiếng Việt (`Phiên 5 giờ` / `Hạn mức 1 tuần`), thanh tiến độ mảnh không nhiễu số lặp, và tự gộp cặp bản ghi `5h`+`1w` trùng trong 5 prompt gần nhất.
 - **Theo dõi thêm 5 AI nền Web qua Extension (`content_web_ai.js` + `WebAiService.swift` + Windows `ingest_server.rs`)**:
   - Hỗ trợ **Perplexity**, **Grok**, **Poe**, **DeepSeek**, **Qwen** (tự bắt prompt, tên cuộc trò chuyện, model, điểm/hạn mức hiển thị & cảnh báo chạm limit; bật nhanh bằng nút `+` trong `Edit Controls`).
 - **Theo dõi riêng Google AI Studio (macOS, Windows & Extension v2.8.0)**:
-  - **Web Extension (`content_aistudio.js`)**: tự động bắt prompt, tên cuộc trò chuyện, model và bảng Rate Limits / Usage trên `aistudio.google.com` về provider độc lập **`AI Studio`**.
-  - **Google Cloud Monitoring OAuth (`AiStudioService.swift` / `aistudio_service.rs`)**: kết nối Google Cloud OAuth, tự phát hiện GCP Project (`gen-lang-client-*`) và truy vấn metric `serviceruntime.googleapis.com/api/request_count` (`generativelanguage.googleapis.com`) để theo dõi **RPD / RPM / lỗi 429** của API Key độc lập với Antigravity.
-  - Thêm tab riêng **`AI Studio`** trên thanh điều hướng và bộ lọc **`AI Studio`** trong tab Lịch sử trên cả macOS và Windows.
+  - **Web Extension (`content_aistudio.js`)**: tự động bắt prompt, tên cuộc trò chuyện, model và bảng Rate Limits / Usage trên `aistudio.google.com/usage` về provider độc lập **`AI Studio`**.
+  - **Google Cloud Monitoring OAuth (`AiStudioService.swift` / `aistudio_service.rs`)**: gửi kèm `X-Goog-User-Project` theo đúng project người dùng, mở link kèm `authuser=<email>`, và tự động chuyển êm sang chế độ **Free Tier (Extension)** nếu project chưa bật Billing.
+  - Cập nhật popup Browser Extension hỗ trợ đầy đủ 9 AI (kèm bộ icon trong `extension/icons/providers/`).
 - **Nhận diện plugin Claude trong Microsoft Office (macOS & Windows)**:
   - `SurfaceDetector` tự động gắn nhãn nguồn `MS Word (Claude)`, `MS Excel (Claude)`, `MS PowerPoint (Claude)`, `MS Outlook (Claude)` khi quota Claude thay đổi trong lúc làm việc với bộ ứng dụng Office.
 

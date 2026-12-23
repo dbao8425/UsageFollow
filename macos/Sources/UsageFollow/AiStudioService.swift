@@ -26,6 +26,7 @@ final class AiStudioService: ObservableObject {
     @Published var rateLimitErrorsToday: Int = 0
     @Published var lastUpdated: Date?
     @Published var error: String?
+    @Published var billingRequired = false
 
     // Web Extension metrics (aistudio.google.com)
     @Published var webPrompts24h: Int = 0
@@ -46,11 +47,40 @@ final class AiStudioService: ObservableObject {
     private static let kDailyLimit = "aistudio_daily_rpd_limit"
 
     var effectiveUsedPercent: Double {
-        if let webPct = webRateLimitPercent, !signedIn {
-            return webPct
+        if !signedIn || billingRequired {
+            if let webPct = webRateLimitPercent { return webPct }
+            if let u = webRpdUsed, let l = webRpdLimit, l > 0 {
+                return min(100.0, (Double(u) / Double(l)) * 100.0)
+            }
+            return 0
         }
         guard dailyLimit > 0 else { return 0 }
         return min(100.0, (Double(requestsToday) / Double(dailyLimit)) * 100.0)
+    }
+
+    var usageWebURL: URL {
+        var comps = URLComponents(string: "https://aistudio.google.com/usage")!
+        if let em = email?.trimmingCharacters(in: .whitespacesAndNewlines), !em.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "authuser", value: em)]
+        }
+        return comps.url ?? URL(string: "https://aistudio.google.com/usage")!
+    }
+
+    var needsEnableMonitoringAPI: Bool {
+        guard let err = error else { return false }
+        return err.contains("Chưa bật Cloud Monitoring API") || err.contains("SERVICE_DISABLED") || err.contains("monitoring.googleapis.com")
+    }
+
+    var enableMonitoringURL: URL? {
+        let pid = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pid.isEmpty else { return nil }
+        var comps = URLComponents(string: "https://console.cloud.google.com/apis/library/monitoring.googleapis.com")
+        var items = [URLQueryItem(name: "project", value: pid)]
+        if let em = email?.trimmingCharacters(in: .whitespacesAndNewlines), !em.isEmpty {
+            items.append(URLQueryItem(name: "authuser", value: em))
+        }
+        comps?.queryItems = items
+        return comps?.url
     }
 
     init(db: UsageDatabase) {
@@ -136,6 +166,7 @@ final class AiStudioService: ObservableObject {
         requestsLastMinute = 0
         rateLimitErrorsToday = 0
         error = nil
+        billingRequired = false
         lastRecordedApiRequests = -1
     }
 
@@ -253,6 +284,7 @@ final class AiStudioService: ObservableObject {
                 self.requestsLastMinute = stats.requests1m
                 self.rateLimitErrorsToday = stats.errors429
                 self.lastUpdated = Date()
+                self.billingRequired = false
                 self.error = nil
 
                 if prevReqs >= 0 && stats.requests24h > prevReqs && self.dailyLimit > 0 {
@@ -281,7 +313,11 @@ final class AiStudioService: ObservableObject {
                     )
                 }
                 self.lastRecordedApiRequests = stats.requests24h
+            } catch let nsErr as NSError where nsErr.domain == "AiStudioBilling" {
+                self.billingRequired = true
+                self.error = nil
             } catch {
+                self.billingRequired = false
                 self.error = error.localizedDescription
             }
         }
@@ -385,13 +421,32 @@ final class AiStudioService: ObservableObject {
         }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(projectId, forHTTPHeaderField: "X-Goog-User-Project")
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
-            let msg = String(data: data, encoding: .utf8)?.prefix(200) ?? "HTTP \(code)"
+            let apiMsg: String = {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let err = obj["error"] as? [String: Any],
+                   let m = err["message"] as? String, !m.isEmpty {
+                    return m
+                }
+                return String(data: data, encoding: .utf8).map { String($0.prefix(200)) } ?? "HTTP \(code)"
+            }()
+            let lower = apiMsg.lowercased()
+            if code == 403 && (lower.contains("requires billing") || lower.contains("billing to be enabled") || lower.contains("billing_disabled")) {
+                throw NSError(domain: "AiStudioBilling", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: "Project Free Tier chưa bật Billing."
+                ])
+            }
+            if code == 403 && (lower.contains("has not been used in project") || lower.contains("is disabled") || lower.contains("service_disabled")) {
+                throw NSError(domain: "AiStudio", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: "Chưa bật Cloud Monitoring API cho project \(projectId). Bấm nút bên dưới để bật rồi nhấn Làm mới."
+                ])
+            }
             throw NSError(domain: "AiStudio", code: code, userInfo: [
-                NSLocalizedDescriptionKey: "Cloud Monitoring trả HTTP \(code): \(msg)"
+                NSLocalizedDescriptionKey: "Cloud Monitoring HTTP \(code): \(apiMsg)"
             ])
         }
 

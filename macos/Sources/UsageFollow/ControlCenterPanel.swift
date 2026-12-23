@@ -17,8 +17,8 @@ final class ControlCenterPanelController: NSObject {
     private var localKeyMonitor: Any?
     var onVisibilityChanged: ((Bool) -> Void)?
 
-    static let panelWidth: CGFloat = 358
-    static let panelHeight: CGFloat = 580
+    static let panelWidth: CGFloat = 404
+    static let panelHeight: CGFloat = 680
 
     var isShown: Bool {
         panel?.isVisible ?? false
@@ -71,8 +71,8 @@ final class ControlCenterPanelController: NSObject {
             let panelW = Self.panelWidth
             let panelH = Self.panelHeight
             var x = btnRectOnScreen.midX - panelW / 2
-            x = max(vis.minX + 8, min(x, vis.maxX - panelW - 8))
-            let y = max(vis.minY + 8, btnRectOnScreen.minY - panelH - 6)
+            x = max(vis.minX - 24, min(x, vis.maxX - panelW + 24))
+            let y = max(vis.minY + 4, btnRectOnScreen.minY - panelH + 20)
             panel.setFrame(NSRect(x: x, y: y, width: panelW, height: panelH), display: true)
         }
 
@@ -437,7 +437,28 @@ private struct ResizeCornerArc: Shape {
     }
 }
 
-// MARK: - Control Center Glass Surface Modifier (No Hover Effects)
+// MARK: - Live Behind-Window Translucent Blur (Soft, Non-Opaque macOS Glass)
+
+private struct BehindWindowBlurView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.material = material
+        view.isEmphasized = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.blendingMode != .behindWindow { nsView.blendingMode = .behindWindow }
+        if nsView.state != .active { nsView.state = .active }
+        if nsView.material != material { nsView.material = material }
+    }
+}
+
+// MARK: - Control Center Glass Surface Modifier (Pure Native macOS 26 Liquid Glass, No Hover)
 
 private struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
@@ -450,11 +471,10 @@ private struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 .glassEffect(.regular, in: shape)
                 .overlay(
                     shape.strokeBorder(
-                        highlighted ? Color.orange.opacity(0.65) : Color.white.opacity(0.22),
-                        lineWidth: highlighted ? 1.2 : 0.8
+                        highlighted ? Color.orange.opacity(0.68) : Color.clear,
+                        lineWidth: highlighted ? 1.2 : 0
                     )
                 )
-                .shadow(color: .black.opacity(0.24), radius: 12, x: 0, y: 6)
         } else {
             fallback(content)
         }
@@ -466,14 +486,27 @@ private struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     @ViewBuilder
     private func fallback(_ content: Content) -> some View {
         content
-            .background(.ultraThinMaterial, in: shape)
+            .background(
+                BehindWindowBlurView(material: .hudWindow)
+                    .clipShape(shape)
+            )
             .overlay(
                 shape.strokeBorder(
-                    highlighted ? Color.orange.opacity(0.65) : Color.white.opacity(0.20),
-                    lineWidth: highlighted ? 1.2 : 0.85
+                    highlighted ? Color.orange.opacity(0.68) : Color.white.opacity(0.22),
+                    lineWidth: highlighted ? 1.2 : 0.75
                 )
             )
-            .shadow(color: .black.opacity(0.24), radius: 12, x: 0, y: 6)
+            .shadow(color: .black.opacity(0.20), radius: 10, x: 0, y: 5)
+    }
+}
+
+private struct ScrollClipDisabledModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.scrollClipDisabled(true)
+        } else {
+            content
+        }
     }
 }
 
@@ -566,9 +599,9 @@ struct ControlCenterRootView: View {
 
             if let toolId = activeToolDetail {
                 toolDetailFloatingPanel(for: toolId)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, 38)
+                    .padding(.top, 28)
+                    .padding(.bottom, 38)
                     .matchedGeometryEffect(id: "cc_tile_\(toolId.rawValue)", in: morphNS)
                     .transition(.asymmetric(
                         insertion: .scale(scale: 0.86, anchor: .center).combined(with: .opacity),
@@ -585,9 +618,9 @@ struct ControlCenterRootView: View {
                             .matchedGeometryEffect(id: "cc_sheet_settings", in: morphNS)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
+                .padding(.horizontal, 38)
+                .padding(.top, 28)
+                .padding(.bottom, 38)
                 .transition(.asymmetric(
                     insertion: .scale(scale: 0.84, anchor: .center).combined(with: .opacity),
                     removal: .scale(scale: 0.86, anchor: .center).combined(with: .opacity)
@@ -605,6 +638,7 @@ struct ControlCenterRootView: View {
     private var controlCenterGrid: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 10) {
+                topAppInfoRow
                 gridModules
 
                 // Hidden tiles drawer when in Edit Mode (tap + to restore)
@@ -676,11 +710,12 @@ struct ControlCenterRootView: View {
                 }
                 .padding(.top, 2)
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 14)
-            .padding(.bottom, 24)
+            .padding(.horizontal, 51)
+            .padding(.top, 28)
+            .padding(.bottom, 42)
             .frame(maxWidth: .infinity)
         }
+        .modifier(ScrollClipDisabledModifier())
     }
 
     @ViewBuilder
@@ -800,16 +835,100 @@ struct ControlCenterRootView: View {
         }
 
         if !leftCircles.isEmpty {
-            HStack(alignment: .top, spacing: gap) {
-                ForEach(leftCircles) { c in
-                    editableTileWrapper(c) { aiTile(c) }
+            let circleRows: [[ControlCenterTileItem]] = stride(from: 0, to: leftCircles.count, by: 4).map { idx in
+                Array(leftCircles[idx..<min(idx + 4, leftCircles.count)])
+            }
+            ForEach(Array(circleRows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: gap) {
+                    ForEach(row) { c in
+                        editableTileWrapper(c) { aiTile(c) }
+                    }
+                    if row.count < 4 {
+                        Spacer(minLength: 0)
+                    }
                 }
-                if leftCircles.count < 4 {
-                    Spacer(minLength: 0)
+                .frame(width: gridW, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - Top 1x4 Header Bar (No Logo: App Info + Update + Extension)
+
+    private var topAppInfoRow: some View {
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.0"
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text("Usage Follow")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("v\(appVer)")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(ingestServer.isListening ? Color.green : Color.orange)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(updaterService.hasUpdate ? "Có bản cập nhật mới" : (ingestServer.isListening ? "Đang kết nối · 47821" : "Đang khởi động..."))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
-            .frame(width: gridW, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            Button {
+                if updaterService.hasUpdate {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        showFullSheet = .settings
+                    }
+                } else {
+                    Task { await updaterService.checkForUpdates(silent: false) }
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    HStack(spacing: 4) {
+                        Image(systemName: updaterService.checking ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(updaterService.hasUpdate ? "Mới" : "Cập nhật")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(updaterService.hasUpdate ? Color.accentColor : .primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+
+                    if updaterService.hasUpdate {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 1, y: -1)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help(updaterService.hasUpdate ? "Có bản cập nhật mới" : "Kiểm tra cập nhật")
+
+            Button {
+                updaterService.openExtensionFolder()
+            } label: {
+                Image(systemName: "puzzlepiece.extension")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 28)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Mở thư mục Browser Extension")
         }
+        .padding(.horizontal, 14)
+        .frame(width: gridW, height: 48)
+        .contentShape(Capsule())
+        .modifier(ControlCenterGlassModifier(shape: Capsule(), highlighted: updaterService.hasUpdate))
     }
 
     // MARK: - Zero-Shift In-Place Edit Overlay (- Remove Badge + Real-Time Mouse Resize)
@@ -1075,49 +1194,181 @@ struct ControlCenterRootView: View {
         .matchedGeometryEffect(id: "cc_tile_\(id.rawValue)", in: morphNS)
     }
 
+    private struct ActivitySummaryData {
+        let latest: UsageEvent?
+        let todayCount: Int
+        let topProviderLine: String
+        let dailyCounts: [(label: String, count: Int)]
+    }
+
+    private static let isoFracFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlainFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private func parseEventDate(_ isoStr: String) -> Date? {
+        Self.isoFracFormatter.date(from: isoStr) ?? Self.isoPlainFormatter.date(from: isoStr)
+    }
+
+    private func computeActivitySummary() -> ActivitySummaryData {
+        let cal = Calendar.current
+        let now = Date()
+        let todayStart = cal.startOfDay(for: now)
+        let weekdaySymbols = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
+
+        var buckets: [(dayStart: Date, label: String, count: Int)] = []
+        for offset in (0..<7).reversed() {
+            let d = cal.date(byAdding: .day, value: -offset, to: todayStart) ?? todayStart
+            let wd = cal.component(.weekday, from: d)
+            let lbl = weekdaySymbols[(wd - 1) % 7]
+            buckets.append((d, lbl, 0))
+        }
+
+        var todayByProvider: [String: Int] = [:]
+        var todayTotal = 0
+        for ev in db.events {
+            guard let evDate = parseEventDate(ev.timestamp) else { continue }
+            if evDate >= todayStart {
+                todayTotal += 1
+                todayByProvider[ev.provider, default: 0] += 1
+            }
+            let evDay = cal.startOfDay(for: evDate)
+            if let idx = buckets.firstIndex(where: { $0.dayStart == evDay }) {
+                buckets[idx].count += 1
+            }
+        }
+
+        let topLine = todayByProvider
+            .sorted { $0.value > $1.value }
+            .prefix(2)
+            .map { "\($0.key) \($0.value)" }
+            .joined(separator: " · ")
+
+        return ActivitySummaryData(
+            latest: db.events.first,
+            todayCount: todayTotal,
+            topProviderLine: topLine.isEmpty ? "Chưa có lượt hôm nay" : topLine,
+            dailyCounts: buckets.map { ($0.label, $0.count) }
+        )
+    }
+
+    private func relativeTimeShort(_ isoStr: String) -> String {
+        guard let d = parseEventDate(isoStr) else { return "" }
+        let diff = max(0, Int(Date().timeIntervalSince(d)))
+        if diff < 60 { return "vừa xong" }
+        if diff < 3600 { return "\(diff / 60)p" }
+        if diff < 86400 { return "\(diff / 3600)g" }
+        return "\(diff / 86400)ng"
+    }
+
+    private func providerKind(for name: String) -> ProviderKind? {
+        switch name.lowercased() {
+        case "claude": return .claude
+        case "antigravity": return .antigravity
+        case "gemini": return .gemini
+        case "ai studio": return .aiStudio
+        case "chatgpt": return .chatgpt
+        case "perplexity": return .perplexity
+        case "grok": return .grok
+        case "poe": return .poe
+        case "deepseek": return .deepseek
+        case "qwen": return .qwen
+        default: return nil
+        }
+    }
+
     private var activitySquareTile: some View {
-        let latest = db.events.first
+        let sum = computeActivitySummary()
+        let maxCount = max(1, sum.dailyCounts.map(\.count).max() ?? 1)
         return Button {
             withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
                 showFullSheet = .history
             }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Hoạt động")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                // Header: Live dot + Title + Today count pill
+                HStack(spacing: 4) {
                     Circle()
                         .fill(ingestServer.isListening ? Color.green : Color.orange)
                         .frame(width: 6, height: 6)
+                    Text("Hoạt động")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 2)
+                    Text("\(sum.todayCount) lượt")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
                 }
-                Spacer(minLength: 0)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(latest?.conversationTitle ?? latest?.provider ?? "Chưa có dữ liệu")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    if let ev = latest {
-                        Text("\(ev.provider) · \(fmt2(ev.newPercent))%")
-                            .font(.system(size: 10))
-                            .monospacedDigit()
+
+                // Latest prompt card (balanced middle, no empty gap)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let ev = sum.latest {
+                        HStack(spacing: 4) {
+                            if let k = providerKind(for: ev.provider) {
+                                ProviderLogo(kind: k, size: 12)
+                            }
+                            Text(ev.provider)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : "\(fmt2(ev.newPercent))%")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : Color.secondary)
+                            Text("· \(relativeTimeShort(ev.timestamp))")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Text(ev.conversationTitle?.isEmpty == false ? ev.conversationTitle! : ev.model)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Chưa có hoạt động")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    }
+                    Text(sum.topProviderLine)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                // Real 7-day sparkline with weekday initials
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(Array(sum.dailyCounts.enumerated()), id: \.offset) { idx, day in
+                        let isToday = (idx == sum.dailyCounts.count - 1)
+                        let ratio = CGFloat(day.count) / CGFloat(maxCount)
+                        let barH = day.count == 0 ? 3.5 : max(6, ratio * 22)
+                        VStack(spacing: 2) {
+                            Capsule()
+                                .fill(isToday ? Color.accentColor : Color.primary.opacity(day.count > 0 ? 0.30 : 0.12))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: barH)
+                            Text(day.label)
+                                .font(.system(size: 7.5, weight: isToday ? .bold : .regular))
+                                .foregroundStyle(isToday ? Color.primary : Color.secondary)
+                        }
                     }
                 }
-                HStack(alignment: .bottom, spacing: 3) {
-                    ForEach(0..<7, id: \.self) { idx in
-                        let h: CGFloat = [8, 15, 11, 19, 13, 17, 21][idx]
-                        Capsule()
-                            .fill(idx == 6 ? Color.accentColor : Color.primary.opacity(0.28))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: h)
-                    }
-                }
-                .frame(height: 21)
+                .frame(height: 33, alignment: .bottom)
             }
-            .padding(12)
+            .padding(11)
             .frame(width: pillW, height: pillW)
             .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         }
@@ -1126,23 +1377,28 @@ struct ControlCenterRootView: View {
     }
 
     private var activityWideTile: some View {
-        let latest = db.events.first
+        let sum = computeActivitySummary()
         return Button {
             withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
                 showFullSheet = .history
             }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(latest?.conversationTitle ?? "Hoạt động gần nhất")
+                if let ev = sum.latest, let k = providerKind(for: ev.provider) {
+                    ProviderLogo(kind: k, size: 22)
+                } else {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sum.latest?.conversationTitle ?? "Hoạt động gần nhất")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                    Text(latest.map { "\($0.provider) · \(fmt2($0.newPercent))%" } ?? "Mở lịch sử DB")
+                    Text("\(sum.todayCount) lượt hôm nay · \(sum.topProviderLine)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -1213,16 +1469,12 @@ struct ControlCenterRootView: View {
             }
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 10) {
-                    // 1. Account Droplist (if multi-account) + 5h/1w Quota Bars
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. Account Droplist (if multi-account) + Grouped Quota Cards
                     toolQuotaSection(for: id)
 
-                    Divider().opacity(0.3)
-
-                    // 2. Recent 5 prompts for this tool
+                    // 2. Recent 5 distinct prompts for this tool
                     recentFivePromptsSection(for: id)
-
-                    Divider().opacity(0.3)
 
                     // 3. Login / Account Controls at bottom
                     toolLoginFooter(for: id)
@@ -1257,6 +1509,92 @@ struct ControlCenterRootView: View {
         }
     }
 
+    // MARK: - Apple HIG Quota Components (Visual Hierarchy + Gestalt Grouping + Clean Signal)
+
+    private static func localizedWindowLabel(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "5h limit" || lower == "5h" || lower.contains("5-hour") || lower.contains("5 hour") {
+            return "Phiên 5 giờ"
+        }
+        if lower == "weekly limit" || lower == "weekly" || lower == "7d" || lower.contains("7-day") || lower.contains("7 day") {
+            return "Hạn mức 1 tuần"
+        }
+        return raw
+    }
+
+    private static func localizedGroupName(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "gemini models" { return "Nhóm Gemini" }
+        if lower == "claude and gpt models" { return "Nhóm Claude & GPT" }
+        return raw
+    }
+
+    private static func compactPercentText(_ pct: Double) -> String {
+        let clamped = min(max(pct, 0), 100)
+        if clamped == 0 { return "0%" }
+        if clamped >= 100 { return "100%" }
+        return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), clamped)
+    }
+
+    private func quotaGroupCard<Content: View>(
+        title: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.primary)
+            }
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+    }
+
+    private func cleanQuotaRow(title: String, percent: Double, subtitle: String) -> some View {
+        let clamped = min(max(percent, 0), 100)
+        let color = usageColor(clamped)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(Self.compactPercentText(clamped))
+                    .font(.system(size: 12.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(clamped > 0 ? color : .secondary)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.10))
+                    if clamped > 0 {
+                        Capsule()
+                            .fill(color)
+                            .frame(width: max(5, geo.size.width * CGFloat(clamped / 100.0)))
+                    }
+                }
+            }
+            .frame(height: 5)
+
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
     @ViewBuilder
     private func toolQuotaSection(for id: ControlCenterTileId) -> some View {
         switch id {
@@ -1277,43 +1615,68 @@ struct ControlCenterRootView: View {
             }
             if let acct = claudeService.accounts.first(where: { $0.id == selectedClaudeAccountId }) ?? claudeService.accounts.first {
                 if let u = acct.usage {
-                    if let fh = u.five_hour {
-                        MetricBarRow(title: "Phiên 5 giờ", percent: fh.percent, resetLabel: Self.formatResetDate(fh.resetDate))
-                    }
-                    if let sd = u.seven_day {
-                        MetricBarRow(title: "Hạn mức 1 tuần", percent: sd.percent, resetLabel: Self.formatResetDate(sd.resetDate))
+                    quotaGroupCard(title: acct.label) {
+                        if let fh = u.five_hour {
+                            cleanQuotaRow(
+                                title: "Phiên 5 giờ",
+                                percent: fh.percent,
+                                subtitle: Self.formatResetDate(fh.resetDate)
+                            )
+                        }
+                        if let sd = u.seven_day {
+                            cleanQuotaRow(
+                                title: "Hạn mức 1 tuần",
+                                percent: sd.percent,
+                                subtitle: Self.formatResetDate(sd.resetDate)
+                            )
+                        }
                     }
                 } else {
-                    Text(acct.error ?? "Đang tải hạn mức Claude...")
+                    quotaGroupCard {
+                        Text(acct.error ?? "Đang tải hạn mức Claude...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                quotaGroupCard {
+                    Text("Chưa kết nối tài khoản Claude.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else {
-                Text("Chưa kết nối tài khoản Claude.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
         case .antigravity:
             if !agyService.quotaGroups.isEmpty {
-                ForEach(agyService.quotaGroups) { grp in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(grp.name)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(grp.windows) { w in
-                            MetricBarRow(title: w.label, percent: w.usedPercent, resetLabel: Self.formatResetDate(w.resetDate))
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(agyService.quotaGroups) { grp in
+                        quotaGroupCard(title: Self.localizedGroupName(grp.name)) {
+                            ForEach(grp.windows) { w in
+                                cleanQuotaRow(
+                                    title: Self.localizedWindowLabel(w.label),
+                                    percent: w.usedPercent,
+                                    subtitle: Self.formatResetDate(w.resetDate)
+                                )
+                            }
                         }
                     }
                 }
             } else if !agyService.models.isEmpty {
-                ForEach(agyService.models.prefix(4)) { m in
-                    MetricBarRow(title: m.label, percent: m.usedPercent, resetLabel: Self.formatResetDate(m.resetDate))
+                quotaGroupCard(title: "Hạn mức theo Model") {
+                    ForEach(agyService.models.prefix(4)) { m in
+                        cleanQuotaRow(
+                            title: m.label,
+                            percent: m.usedPercent,
+                            subtitle: Self.formatResetDate(m.resetDate)
+                        )
+                    }
                 }
             } else {
-                Text("Chưa có dữ liệu hạn mức Antigravity.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                quotaGroupCard {
+                    Text("Chưa có dữ liệu hạn mức Antigravity.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
         case .gemini:
@@ -1332,91 +1695,163 @@ struct ControlCenterRootView: View {
                 }
             }
             if let acct = geminiService.accounts.first(where: { $0.id == selectedGeminiAccountId }) ?? geminiService.accounts.first {
-                MetricBarRow(
-                    title: "Phiên 5 giờ",
-                    percent: acct.fiveHourPercent ?? 0,
-                    resetLabel: acct.fiveHourResetText.isEmpty ? "Google One / Web" : acct.fiveHourResetText
-                )
-                MetricBarRow(
-                    title: "Hạn mức 1 tuần",
-                    percent: acct.sevenDayPercent ?? 0,
-                    resetLabel: acct.sevenDayResetText.isEmpty ? "Google One / Web" : acct.sevenDayResetText
-                )
+                quotaGroupCard(title: acct.label) {
+                    cleanQuotaRow(
+                        title: "Phiên 5 giờ",
+                        percent: acct.fiveHourPercent ?? 0,
+                        subtitle: acct.fiveHourResetText.isEmpty ? "Google One / Web" : acct.fiveHourResetText
+                    )
+                    cleanQuotaRow(
+                        title: "Hạn mức 1 tuần",
+                        percent: acct.sevenDayPercent ?? 0,
+                        subtitle: acct.sevenDayResetText.isEmpty ? "Google One / Web" : acct.sevenDayResetText
+                    )
+                }
             } else {
-                Text("Chưa có dữ liệu Gemini Web (hãy mở gemini.google.com với Extension).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                quotaGroupCard {
+                    Text("Chưa có dữ liệu Gemini Web (mở gemini.google.com với Extension).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
         case .aiStudio:
-            if aiStudioService.signedIn {
-                if aiStudioService.projects.count > 1 {
-                    Picker("Project", selection: Binding(
-                        get: { aiStudioService.projectId },
-                        set: { aiStudioService.setProjectId($0) }
-                    )) {
-                        ForEach(aiStudioService.projects) { p in
-                            Text("\(p.name) (\(p.id))").tag(p.id)
+            quotaGroupCard(title: aiStudioService.signedIn && !aiStudioService.billingRequired ? "Google Cloud API" : "AI Studio Web") {
+                if aiStudioService.signedIn && !aiStudioService.billingRequired {
+                    if aiStudioService.projects.count > 1 {
+                        Picker("Project", selection: Binding(
+                            get: { aiStudioService.projectId },
+                            set: { aiStudioService.setProjectId($0) }
+                        )) {
+                            ForEach(aiStudioService.projects) { p in
+                                Text("\(p.name) (\(p.id))").tag(p.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .font(.caption)
+                    }
+                    cleanQuotaRow(
+                        title: "Hạn mức ngày (\(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit) RPD)",
+                        percent: aiStudioService.effectiveUsedPercent,
+                        subtitle: "RPM: \(aiStudioService.requestsLastMinute) · Lỗi 429: \(aiStudioService.rateLimitErrorsToday)"
+                    )
+                } else {
+                    let rowTitle: String = {
+                        if let u = aiStudioService.webRpdUsed, let l = aiStudioService.webRpdLimit, l > 0 {
+                            return "Hạn mức ngày (\(u)/\(l) RPD)"
+                        }
+                        return "Hoạt động 24 giờ (\(aiStudioService.webPrompts24h) lượt)"
+                    }()
+                    let subText: String = {
+                        if let m = aiStudioService.webLastModel, aiStudioService.webRpdUsed != nil {
+                            return "\(m) · \(aiStudioService.webPrompts24h) lượt chat"
+                        }
+                        return "Tự bắt khi chat trên aistudio.google.com"
+                    }()
+                    cleanQuotaRow(
+                        title: rowTitle,
+                        percent: aiStudioService.effectiveUsedPercent,
+                        subtitle: subText
+                    )
+                    HStack(spacing: 8) {
+                        Button("Mở AI Studio Usage") {
+                            NSWorkspace.shared.open(aiStudioService.usageWebURL)
+                        }
+                        .nativeGlassButton(prominent: true)
+                        .controlSize(.small)
+                        Spacer()
+                        if aiStudioService.billingRequired {
+                            Text("Free Tier")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .pickerStyle(.menu)
-                    .font(.caption)
                 }
-                MetricBarRow(
-                    title: "API hôm nay (\(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit) RPD)",
-                    percent: aiStudioService.effectiveUsedPercent,
-                    resetLabel: "RPM: \(aiStudioService.requestsLastMinute) · Lỗi 429: \(aiStudioService.rateLimitErrorsToday)"
-                )
-            } else {
-                MetricBarRow(
-                    title: "Web AI Studio (24h)",
-                    percent: aiStudioService.webRateLimitPercent ?? 0,
-                    resetLabel: "\(aiStudioService.webPrompts24h) lượt đã bắt qua Extension"
-                )
-            }
-            if let err = aiStudioService.error, !err.isEmpty {
-                Text(err).font(.caption2).foregroundStyle(.red)
+                if let err = aiStudioService.error, !err.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if aiStudioService.needsEnableMonitoringAPI, let url = aiStudioService.enableMonitoringURL {
+                            Button("Bật Cloud Monitoring API") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .nativeGlassButton(prominent: true)
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
 
         case .chatgpt:
             if chatgptService.signedIn && !chatgptService.windows.isEmpty {
-                ForEach(chatgptService.windows) { w in
-                    MetricBarRow(title: w.label, percent: w.usedPercent, resetLabel: w.resetText)
+                quotaGroupCard(title: chatgptService.email ?? "ChatGPT") {
+                    ForEach(chatgptService.windows) { w in
+                        cleanQuotaRow(
+                            title: Self.localizedWindowLabel(w.label),
+                            percent: w.usedPercent,
+                            subtitle: w.resetText
+                        )
+                    }
                 }
             } else {
-                Text(chatgptService.error ?? "Chưa đăng nhập ChatGPT OAuth.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                quotaGroupCard {
+                    Text(chatgptService.error ?? "Chưa đăng nhập ChatGPT OAuth.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
         case .perplexity, .grok, .poe, .deepseek, .qwen:
             let st = webAiService.status(for: id.displayName)
             let p5 = st.lastPercent ?? min(95.0, Double(st.turns5h) * 4.0)
             let p7 = min(100.0, Double(st.turns7d) * 1.5)
-            MetricBarRow(
-                title: "Phiên 5 giờ (\(st.turns5h) lượt)",
-                percent: p5,
-                resetLabel: st.statusNote ?? "Tự bắt từ Extension trên web"
-            )
-            MetricBarRow(
-                title: "Hoạt động 7 ngày (\(st.turns7d) lượt)",
-                percent: p7,
-                resetLabel: st.lastModel.map { "Model gần nhất: \($0)" } ?? "Web (\(id.displayName))"
-            )
+            quotaGroupCard(title: "\(id.displayName) Web") {
+                cleanQuotaRow(
+                    title: "Phiên 5 giờ (\(st.turns5h) lượt)",
+                    percent: p5,
+                    subtitle: st.statusNote ?? "Tự bắt từ Extension trên web"
+                )
+                cleanQuotaRow(
+                    title: "Hạn mức 1 tuần (\(st.turns7d) lượt)",
+                    percent: p7,
+                    subtitle: st.lastModel.map { "Model gần nhất: \($0)" } ?? "Web (\(id.displayName))"
+                )
+            }
 
         default:
             EmptyView()
         }
     }
 
+    private func deduplicatedRecentEvents(for provider: String, limit: Int) -> [UsageEvent] {
+        var result: [UsageEvent] = []
+        for ev in db.events where ev.provider == provider {
+            if let last = result.last {
+                let sameTitle = (last.conversationTitle ?? "") == (ev.conversationTitle ?? "")
+                let samePrompt = (last.promptContent ?? "") == (ev.promptContent ?? "")
+                let d1 = parseEventDate(last.timestamp)?.timeIntervalSince1970 ?? 0
+                let d2 = parseEventDate(ev.timestamp)?.timeIntervalSince1970 ?? 0
+                if sameTitle && samePrompt && abs(d1 - d2) <= 5.0 {
+                    // Collapse paired 5h + 1w records from the same prompt turn
+                    continue
+                }
+            }
+            result.append(ev)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
     private func recentFivePromptsSection(for id: ControlCenterTileId) -> some View {
         let prov = id.providerName ?? ""
-        let recent = db.events.filter { $0.provider == prov }.prefix(5)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        let recent = deduplicatedRecentEvents(for: prov, limit: 5)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
                 Text("5 prompt gần nhất")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(.primary)
                 Spacer()
                 Button("Xem tất cả") {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -1424,40 +1859,43 @@ struct ControlCenterRootView: View {
                         showFullSheet = .history
                     }
                 }
-                .font(.caption2.weight(.medium))
+                .font(.system(size: 11, weight: .medium))
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
             }
 
             if recent.isEmpty {
                 Text("Chưa có lịch sử cho \(id.displayName).")
-                    .font(.caption2)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
             } else {
-                ForEach(Array(recent)) { ev in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
+                ForEach(recent) { ev in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(ev.conversationTitle?.isEmpty == false ? ev.conversationTitle! : ev.model)
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Spacer()
-                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : "\(fmt2(ev.newPercent))%")
-                                .font(.caption2.monospacedDigit().weight(.semibold))
+                            Spacer(minLength: 4)
+                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : Self.compactPercentText(ev.newPercent))
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
                                 .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : Color.secondary)
                         }
                         if let p = ev.promptContent, !p.isEmpty {
                             Text(p)
-                                .font(.caption2)
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
                         Text("\(ev.surface) · \(ev.timeDisplay)")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(7)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
         }
@@ -1483,7 +1921,7 @@ struct ControlCenterRootView: View {
 
         case .antigravity:
             HStack(spacing: 8) {
-                Button("Đăng nhập Google (OAuth)") {
+                Button("Đăng nhập Google") {
                     agyService.loginWithGoogle()
                 }
                 .nativeGlassButton(prominent: true)
@@ -1500,59 +1938,65 @@ struct ControlCenterRootView: View {
             }
 
         case .aiStudio:
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 if !aiStudioService.signedIn {
-                    Button(aiStudioService.loggingIn ? "Đang chờ Google..." : "Kết nối Google Cloud (OAuth)") {
+                    Button(aiStudioService.loggingIn ? "Đang chờ Google..." : "Kết nối Google Cloud") {
                         aiStudioService.loginGoogleCloud()
                     }
                     .nativeGlassButton(prominent: true)
                     .controlSize(.small)
                     .disabled(aiStudioService.loggingIn)
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         TextField("Project ID", text: $aiStudioProjectInput)
                             .textFieldStyle(.roundedBorder)
-                            .font(.caption2)
+                            .font(.system(size: 11))
                             .onAppear {
                                 if aiStudioProjectInput.isEmpty { aiStudioProjectInput = aiStudioService.projectId }
                                 if aiStudioLimitInput.isEmpty { aiStudioLimitInput = String(aiStudioService.dailyLimit) }
                             }
                         TextField("RPD", text: $aiStudioLimitInput)
                             .textFieldStyle(.roundedBorder)
-                            .font(.caption2)
-                            .frame(width: 58)
+                            .font(.system(size: 11))
+                            .frame(width: 60)
                         Button("Lưu") {
                             aiStudioService.setProjectId(aiStudioProjectInput)
                             if let lim = Int(aiStudioLimitInput), lim > 0 {
                                 aiStudioService.setDailyLimit(lim)
                             }
                         }
-                        .nativeGlassButton()
+                        .nativeGlassButton(prominent: true)
                         .controlSize(.small)
                     }
-                    Button("Đăng xuất Google Cloud") {
-                        aiStudioService.logoutGoogleCloud()
+                    HStack {
+                        Spacer()
+                        Button("Đăng xuất Google Cloud") {
+                            aiStudioService.logoutGoogleCloud()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.red.opacity(0.85))
                     }
-                    .nativeGlassButton()
-                    .controlSize(.mini)
                 }
             }
 
         case .chatgpt:
             HStack(spacing: 8) {
                 if !chatgptService.signedIn {
-                    Button(chatgptService.loggingIn ? "Đang chờ..." : "Đăng nhập ChatGPT (OAuth)") {
+                    Button(chatgptService.loggingIn ? "Đang chờ..." : "Đăng nhập ChatGPT") {
                         chatgptService.login()
                     }
                     .nativeGlassButton(prominent: true)
                     .controlSize(.small)
                     .disabled(chatgptService.loggingIn)
                 } else {
+                    Spacer()
                     Button("Đăng xuất ChatGPT") {
                         chatgptService.logout()
                     }
-                    .nativeGlassButton()
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.red.opacity(0.85))
                 }
             }
 

@@ -391,6 +391,102 @@ function buildIngestPayload(meta, stats, overrides = {}) {
   };
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function recordProviderActivity(payload, ok, isPrompt = false, errMsg = null) {
+  if (!payload || typeof payload !== "object") return;
+  const provider =
+    typeof payload.provider === "string" && payload.provider.trim()
+      ? payload.provider.trim()
+      : null;
+  if (!provider) return;
+
+  const now = Date.now();
+  const timeStr = new Date(now).toLocaleTimeString();
+  const st = await chrome.storage.local.get(["providerActivity"]);
+  const activity =
+    st.providerActivity && typeof st.providerActivity === "object"
+      ? { ...st.providerActivity }
+      : {};
+  const prev =
+    activity[provider] && typeof activity[provider] === "object"
+      ? activity[provider]
+      : {};
+
+  const prevTs = Array.isArray(prev.prompt_timestamps)
+    ? prev.prompt_timestamps.filter(
+        (t) => typeof t === "number" && Number.isFinite(t) && t > now - DAY_MS
+      )
+    : [];
+  if (isPrompt && payload.prompt_content) {
+    prevTs.push(now);
+  }
+
+  const p5 =
+    typeof payload.five_hour_percent === "number" && Number.isFinite(payload.five_hour_percent)
+      ? Math.min(100, Math.max(0, payload.five_hour_percent))
+      : typeof prev.five_hour_percent === "number"
+        ? prev.five_hour_percent
+        : null;
+  const p7 =
+    typeof payload.seven_day_percent === "number" && Number.isFinite(payload.seven_day_percent)
+      ? Math.min(100, Math.max(0, payload.seven_day_percent))
+      : typeof prev.seven_day_percent === "number"
+        ? prev.seven_day_percent
+        : null;
+
+  const rpdUsed =
+    provider === "AI Studio" && typeof payload.prompt_count_5h === "number" && Number.isFinite(payload.prompt_count_5h)
+      ? payload.prompt_count_5h
+      : typeof prev.rpd_used === "number"
+        ? prev.rpd_used
+        : null;
+  const rpdLimit =
+    provider === "AI Studio" && typeof payload.prompt_count_7d === "number" && Number.isFinite(payload.prompt_count_7d) && payload.prompt_count_7d > 0
+      ? payload.prompt_count_7d
+      : typeof prev.rpd_limit === "number"
+        ? prev.rpd_limit
+        : null;
+
+  activity[provider] = {
+    provider,
+    model: payload.model || prev.model || null,
+    account_email: payload.account_email || prev.account_email || null,
+    five_hour_percent: p5,
+    seven_day_percent: p7,
+    rpd_used: rpdUsed,
+    rpd_limit: rpdLimit,
+    limit_hit:
+      typeof payload.limit_hit === "boolean"
+        ? payload.limit_hit
+        : Boolean(prev.limit_hit && (p5 === null || p5 >= 100)),
+    limit_message:
+      payload.limit_message !== undefined
+        ? payload.limit_message
+        : prev.limit_message || null,
+    prompt_timestamps: prevTs,
+    lastSyncAt: now,
+    lastOk: Boolean(ok),
+    lastTitle: payload.conversation_title || prev.lastTitle || null
+  };
+
+  const patch = { providerActivity: activity };
+  if (isPrompt || provider !== "Gemini") {
+    patch.lastGlobalEvent = {
+      provider,
+      model: payload.model || provider,
+      effort: payload.effort || null,
+      account: payload.account_email || payload.account_label || null,
+      timeStr,
+      at: now,
+      ok: Boolean(ok),
+      error: ok ? null : errMsg || null,
+      hasPrompt: Boolean(isPrompt && payload.prompt_content)
+    };
+  }
+  await chrome.storage.local.set(patch);
+}
+
 async function postIngest(payload, isPromptEvent) {
   const nowStr = new Date().toLocaleTimeString();
   const nowMs = Date.now();
@@ -401,28 +497,33 @@ async function postIngest(payload, isPromptEvent) {
       body: JSON.stringify(payload)
     });
     const ok = res.ok;
+    const errMsg = ok ? null : `HTTP ${res.status}`;
     const statusPatch = {
       lastSyncOk: ok,
       lastIngestAt: nowMs,
       lastHeartbeatAt: nowStr,
-      lastError: ok ? null : `HTTP ${res.status}`
+      lastError: errMsg
     };
     if (isPromptEvent) {
       statusPatch.lastSyncAt = nowStr;
-      statusPatch.lastAccount = payload.account_email || payload.account_label || "Gemini Web";
-      statusPatch.lastModel = payload.model || "Gemini";
+      statusPatch.lastAccount =
+        payload.account_email || payload.account_label || payload.provider || "Gemini Web";
+      statusPatch.lastModel = payload.model || payload.provider || "Gemini";
       statusPatch.lastEffort = payload.effort || "Auto";
       statusPatch.lastTitle = payload.conversation_title || "";
     }
     await chrome.storage.local.set(statusPatch);
+    await recordProviderActivity(payload, ok, isPromptEvent, errMsg);
     return { ok };
   } catch (err) {
+    const errMsg = "Không kết nối được Usage Follow (127.0.0.1:47821)";
     await chrome.storage.local.set({
       lastSyncOk: false,
       lastIngestAt: nowMs,
       lastHeartbeatAt: nowStr,
-      lastError: "Không kết nối được Usage Follow (127.0.0.1:47821)"
+      lastError: errMsg
     });
+    await recordProviderActivity(payload, false, isPromptEvent, errMsg);
     return { ok: false, error: String(err) };
   }
 }
@@ -502,9 +603,6 @@ async function handleRealUsageEvent(rawPayload) {
     lastAccountMeta: meta,
     lastRealUsageSyncAt: now
   });
-
-  // Close background /usage tab immediately once real % has been scraped
-  closeBgUsageTab();
 
   const ingestPayload = buildIngestPayload(meta, stats, {
     scope: "Sync",
@@ -781,15 +879,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "CHATGPT_PROMPT_EVENT") {
-    // Not a Gemini event: forward as-is, do not touch Gemini status/state.
-    enqueue(() => postIngest(msg.payload || {}, false))
+    enqueue(() => postIngest(msg.payload || {}, true))
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
 
   if (msg.type === "AISTUDIO_EVENT" || msg.type === "WEB_AI_EVENT") {
-    enqueue(() => postIngest(msg.payload || {}, false))
+    const payload = msg.payload || {};
+    const hasPrompt = Boolean(payload.prompt_content);
+    enqueue(() => postIngest(payload, hasPrompt))
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

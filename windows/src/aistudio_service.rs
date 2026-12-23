@@ -35,14 +35,21 @@ pub struct AiStudioState {
     pub web_rpd_limit: Option<i64>,
     pub last_updated: Option<String>,
     pub error: Option<String>,
+    pub billing_required: bool,
 }
 
 impl AiStudioState {
     pub fn effective_used_percent(&self) -> f64 {
-        if !self.signed_in {
+        if !self.signed_in || self.billing_required {
             if let Some(p) = self.web_rate_limit_percent {
                 return p.clamp(0.0, 100.0);
             }
+            if let (Some(u), Some(l)) = (self.web_rpd_used, self.web_rpd_limit) {
+                if l > 0 {
+                    return ((u as f64 / l as f64) * 100.0).clamp(0.0, 100.0);
+                }
+            }
+            return 0.0;
         }
         if self.daily_limit <= 0 {
             return 0.0;
@@ -334,6 +341,7 @@ impl AiStudioService {
                     st.requests_last_minute = reqs_min;
                     st.errors_429_today = errs_429;
                     st.last_updated = Some(Local::now().format("%H:%M:%S").to_string());
+                    st.billing_required = false;
                     st.error = None;
                 }
 
@@ -372,7 +380,13 @@ impl AiStudioService {
             }
             Err(e) => {
                 if let Ok(mut st) = self.state.lock() {
-                    st.error = Some(e);
+                    if e == "BILLING_REQUIRED" {
+                        st.billing_required = true;
+                        st.error = None;
+                    } else {
+                        st.billing_required = false;
+                        st.error = Some(e);
+                    }
                 }
             }
         }
@@ -457,11 +471,36 @@ fn fetch_monitoring_stats(project_id: &str, access_token: &str) -> Result<(i64, 
         pct_encode(&end_str),
     );
 
-    let resp = ureq::get(&url)
+    let resp = match ureq::get(&url)
         .set("Authorization", &format!("Bearer {access_token}"))
+        .set("X-Goog-User-Project", project_id)
         .timeout(Duration::from_secs(15))
         .call()
-        .map_err(|e| format!("Lỗi Cloud Monitoring: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            let lower = body.to_lowercase();
+            if code == 403
+                && (lower.contains("requires billing")
+                    || lower.contains("billing to be enabled")
+                    || lower.contains("billing_disabled"))
+            {
+                return Err("BILLING_REQUIRED".to_string());
+            }
+            if code == 403
+                && (lower.contains("has not been used in project")
+                    || lower.contains("is disabled")
+                    || lower.contains("service_disabled"))
+            {
+                return Err(format!(
+                    "Chưa bật Cloud Monitoring API cho project {project_id}. Hãy bật tại https://console.cloud.google.com/apis/library/monitoring.googleapis.com?project={project_id}"
+                ));
+            }
+            return Err(format!("Cloud Monitoring HTTP {code}"));
+        }
+        Err(e) => return Err(format!("Lỗi Cloud Monitoring: {e}")),
+    };
     let root: Value = resp
         .into_json()
         .map_err(|e| format!("Lỗi parse Cloud Monitoring JSON: {e}"))?;

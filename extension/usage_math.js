@@ -95,8 +95,8 @@
 
   function getStatusLevel(percent) {
     if (typeof percent !== "number" || !Number.isFinite(percent)) return "green";
-    if (percent >= 90) return "red";
-    if (percent >= 70) return "amber";
+    if (percent >= 95) return "red";
+    if (percent >= 80) return "amber";
     return "green";
   }
 
