@@ -580,11 +580,34 @@ pub fn tile_frame(tile: &Tile, quota: &ToolQuota) -> Border {
         .vertical_alignment(VerticalAlignment::Top)
 }
 
-/// "Remove" badge and resize corner shown on every tile while editing.
-pub fn edit_marks(face: View) -> View {
+/// The corner a tile is resized by.
+pub fn resize_mark(face: View) -> View {
     Grid::new()
         .children((
             face,
+            Border::new()
+                .width(12.0)
+                .height(12.0)
+                .margin(4.0)
+                .border_thickness(Thickness::new(0.0, 0.0, 2.0, 2.0))
+                .corner_radius(CornerRadius::new(0.0, 0.0, 4.0, 0.0))
+                .border_brush(ThemeBrush::Accent)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom),
+        ))
+        .into()
+}
+
+/// A tile while editing: its frame plus the remove badge hanging over the corner.
+pub fn edit_frame(tile: &Tile, frame: Border) -> Border {
+    let (width, height) = tile_size(tile);
+    Border::new()
+        .width(width)
+        .height(height)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top)
+        .content(Grid::new().children((
+            frame,
             Border::new()
                 .width(20.0)
                 .height(20.0)
@@ -599,17 +622,7 @@ pub fn edit_marks(face: View) -> View {
                         .font_size(10.0)
                         .foreground(ThemeBrush::SolidBackground),
                 ),
-            Border::new()
-                .width(12.0)
-                .height(12.0)
-                .margin(4.0)
-                .border_thickness(Thickness::new(0.0, 0.0, 2.0, 2.0))
-                .corner_radius(CornerRadius::new(0.0, 0.0, 4.0, 0.0))
-                .border_brush(ThemeBrush::Accent)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Bottom),
-        ))
-        .into()
+        )))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 # Used by windows-preview.yml.
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Namespace Win -Name Mouse -MemberDefinition @'
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);
 '@
 $shots = Resolve-Path ../shots
@@ -18,7 +18,11 @@ function Shot($name) {
 }
 function Press { [Win.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }
 function Release { [Win.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }
-function MoveTo($x, $y) { [Win.Mouse]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 40 }
+# Injected as real input: SetCursorPos alone moves the cursor without pointer events.
+function MoveTo($x, $y) {
+  $ax = [int](($x + 0.5) * 65536 / $screen.Width); $ay = [int](($y + 0.5) * 65536 / $screen.Height)
+  [Win.Mouse]::mouse_event(0x8001, $ax, $ay, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40
+}
 function Click($x, $y) { MoveTo $x $y; Press; Release; Start-Sleep -Milliseconds 900 }
 function DragTo($x1, $y1, $x2, $y2, $midShot) {
   MoveTo $x1 $y1; Press

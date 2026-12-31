@@ -546,7 +546,7 @@ enum WinMsg {
     ResetTiles,
     BoardPressed(f64, f64),
     BoardMoved(f64, f64),
-    BoardReleased,
+    BoardReleased(f64, f64),
     BoardCanceled,
     RefreshAll,
     PollTick,
@@ -956,7 +956,10 @@ impl Component for MainWindow {
             }
             WinMsg::BoardPressed(x, y) => self.board_pressed(x, y),
             WinMsg::BoardMoved(x, y) => self.board_moved(x, y),
-            WinMsg::BoardReleased => self.board_released(),
+            WinMsg::BoardReleased(x, y) => {
+                self.board_moved(x, y);
+                self.board_released();
+            }
             WinMsg::BoardCanceled => {
                 if let Some(drag) = self.drag.take() {
                     self.tiles = drag.base;
@@ -1436,9 +1439,9 @@ impl Component for MainWindow {
                 self.settings_notice = Some((
                     false,
                     if next {
-                        "Đã bật thông báo hệ thống (80% / 95% / Reset).".to_string()
+                        "Đã bật thông báo hạn mức.".to_string()
                     } else {
-                        "Đã tắt thông báo hệ thống.".to_string()
+                        "Đã tắt thông báo hạn mức.".to_string()
                     },
                 ));
                 self.reload_snapshot();
@@ -2010,6 +2013,23 @@ impl MainWindow {
             let (x, y) = home_ui::cell_origin(tile.col, tile.row);
             let moving = self.drag.as_ref().filter(|d| d.id == id && !d.is_resize);
             let frame = home_ui::tile_frame(tile, &quota);
+            // While editing, an outer box carries the remove badge: the rounded frame would clip it.
+            let frame = if self.is_editing {
+                home_ui::edit_frame(tile, frame.content(home_ui::resize_mark(face)))
+            } else {
+                frame.content(
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .padding(0.0)
+                        .automation_name(id.name())
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .vertical_alignment(VerticalAlignment::Stretch)
+                        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                        .vertical_content_alignment(VerticalAlignment::Stretch)
+                        .content(face)
+                        .on_click(context.message(WinMsg::OpenTile(id))),
+                )
+            };
             let frame = match moving {
                 // Follows the pointer from where it was picked up; the others glide to their cells.
                 Some(drag) => {
@@ -2027,24 +2047,7 @@ impl MainWindow {
                     .translation(x, y)
                     .translation_transition(Duration::from_millis(180)),
             };
-            children.push(if self.is_editing {
-                frame.content(home_ui::edit_marks(face)).into()
-            } else {
-                frame
-                    .content(
-                        Button::new()
-                            .style(ButtonStyle::Subtle)
-                            .padding(0.0)
-                            .automation_name(id.name())
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .vertical_alignment(VerticalAlignment::Stretch)
-                            .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                            .vertical_content_alignment(VerticalAlignment::Stretch)
-                            .content(face)
-                            .on_click(context.message(WinMsg::OpenTile(id))),
-                    )
-                    .into()
-            });
+            children.push(frame.into());
         }
 
         let grid = Grid::new()
@@ -2059,7 +2062,7 @@ impl MainWindow {
             .capture_pointer_on_press(true)
             .on_pointer_pressed(context.callback(|e: PointerEventInfo| WinMsg::BoardPressed(e.x, e.y)))
             .on_pointer_moved(context.callback(|e: PointerEventInfo| WinMsg::BoardMoved(e.x, e.y)))
-            .on_pointer_released(context.callback(|_: PointerEventInfo| WinMsg::BoardReleased))
+            .on_pointer_released(context.callback(|e: PointerEventInfo| WinMsg::BoardReleased(e.x, e.y)))
             .on_pointer_canceled(context.message(WinMsg::BoardCanceled))
             .content(grid)
             .into()
