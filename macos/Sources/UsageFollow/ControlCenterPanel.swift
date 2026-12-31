@@ -2945,6 +2945,10 @@ struct ControlCenterRootView: View {
                                 Text(syncService.syncing ? "Đang đồng bộ..." : "Đã kết nối")
                                     .font(.caption2)
                                     .foregroundStyle(.green)
+                            } else if syncService.needsSignInAgain {
+                                Text("Cần đăng nhập lại")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
                             }
                         }
 
@@ -2971,7 +2975,7 @@ struct ControlCenterRootView: View {
                         }
 
                         if !syncService.signedIn {
-                            Button(syncService.signingIn ? "Đang đăng nhập..." : "Đăng nhập Google Drive") {
+                            Button(syncService.signingIn ? "Đang đăng nhập..." : (syncService.needsSignInAgain ? "Đăng nhập lại Google" : "Đăng nhập Google Drive")) {
                                 syncService.signIn()
                             }
                             .nativeGlassButton(prominent: true)

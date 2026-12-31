@@ -20,8 +20,7 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 - Chữ bị cắt trên thẻ `1×2` và `% tăng` bị xuống dòng trên thẻ Hoạt động.
 - Góc kéo đổi cỡ bị chìm màu trong chế độ `Edit Controls`.
 - Logo ChatGPT màu đen bị chìm trong popup extension ở chế độ tối.
-
-> Windows chỉ đồng bộ số phiên bản, không đổi tính năng.
+- **Đồng bộ Google Drive (macOS & Windows)**: khi Google kết thúc phiên đăng nhập, app hiện `Cần đăng nhập lại` và nút `Đăng nhập lại Google` thay vì vẫn báo `Đã kết nối` và ẩn nút đăng nhập. Các lượt chưa đồng bộ được giữ lại và đẩy lên sau khi đăng nhập.
 
 ---
 

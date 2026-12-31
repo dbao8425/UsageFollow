@@ -170,6 +170,9 @@ final class SyncService: ObservableObject {
         }
     }
 
+    /// Signed in before, but Google ended the session.
+    var needsSignInAgain: Bool { !signedIn && !(email?.isEmpty ?? true) }
+
     // MARK: - Settings
 
     func saveOAuthCredentials(clientId: String, clientSecret: String) {
@@ -275,7 +278,8 @@ final class SyncService: ObservableObject {
         }
 
         guard let refreshToken = Keychain.get(Self.kRefreshToken), !refreshToken.isEmpty else {
-            throw SyncError.auth("Phiên Google Sync hết hạn. Vui lòng đăng nhập lại.")
+            expireSession()
+            throw SyncError.sessionExpired
         }
         let cid = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         let csec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -305,8 +309,19 @@ final class SyncService: ObservableObject {
             }
             return tokens.accessToken
         case .failure(let err):
+            if case SyncError.sessionExpired = err { expireSession() }
             throw err
         }
+    }
+
+    /// Drops the dead tokens so the UI offers sign-in again. Account, Drive folder and unsynced events are kept,
+    /// so sync resumes where it stopped.
+    private func expireSession() {
+        Keychain.delete(Self.kAccessToken)
+        Keychain.delete(Self.kRefreshToken)
+        Keychain.delete(Self.kExpiresAt)
+        signedIn = false
+        statusText = nil
     }
 
     private func fetchUserEmail(accessToken: String) async {
@@ -317,6 +332,10 @@ final class SyncService: ObservableObject {
            let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
            let mail = json["email"] as? String, !mail.isEmpty {
+            if let previous = email, previous != mail { // another account: its Drive folder is a different one
+                db.setSyncState("drive_folder_id", nil)
+                db.setSyncState("drive_page_token", nil)
+            }
             self.email = mail
             db.setSyncState("sync_email", mail)
         }
@@ -640,11 +659,14 @@ final class SyncService: ObservableObject {
     enum SyncError: LocalizedError {
         case auth(String)
         case api(String)
+        /// Google no longer accepts the saved sign-in (`invalid_grant`); only signing in again helps.
+        case sessionExpired
 
         var errorDescription: String? {
             switch self {
             case .auth(let m): return m
             case .api(let m): return m
+            case .sessionExpired: return "Google đã kết thúc phiên đăng nhập. Hãy đăng nhập lại để đồng bộ tiếp."
             }
         }
     }
@@ -933,6 +955,8 @@ final class SyncService: ObservableObject {
             return .failure(SyncError.auth("Lỗi kết nối Google OAuth: \(err.localizedDescription)"))
         }
         guard (200..<300).contains(statusCode) else {
+            let json = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
+            if json?["error"] as? String == "invalid_grant" { return .failure(SyncError.sessionExpired) }
             let short = (String(data: respData, encoding: .utf8) ?? "").prefix(200)
             return .failure(SyncError.auth("Google từ chối token (HTTP \(statusCode)): \(short)"))
         }

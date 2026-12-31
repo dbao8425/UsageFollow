@@ -43,6 +43,9 @@ const K_CLIENT_ID: &str = "sync:client_id";
 const K_CLIENT_SECRET: &str = "sync:client_secret";
 const K_ACCESS_TOKEN: &str = "sync:access_token";
 const K_REFRESH_TOKEN: &str = "sync:refresh_token";
+/// Google no longer accepts the saved sign-in (`invalid_grant`); only signing in again helps.
+const SESSION_EXPIRED: &str =
+    "Google đã kết thúc phiên đăng nhập. Hãy đăng nhập lại để đồng bộ tiếp.";
 const K_EXPIRES_AT: &str = "sync:expires_at";
 const K_EMAIL: &str = "sync:email";
 
@@ -106,6 +109,13 @@ pub struct SyncStateSnapshot {
     pub last_status: Option<String>,
     pub error: Option<String>,
     pub devices: Vec<DeviceEntry>,
+}
+
+impl SyncStateSnapshot {
+    /// Signed in before, but Google ended the session.
+    pub fn needs_sign_in_again(&self) -> bool {
+        !self.signed_in && self.email.as_deref().is_some_and(|e| !e.trim().is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -574,8 +584,14 @@ impl SyncService {
 
         let email = fetch_user_email(&access).ok();
         if let Some(em) = &email {
+            // Another account: its Drive folder is a different one.
+            let switched = storage::get_secret(K_EMAIL).is_some_and(|old| old != *em);
             storage::set_secret(K_EMAIL, em);
             if let Ok(d) = self.db.lock() {
+                if switched {
+                    d.delete_sync_state("drive_folder_id");
+                    d.delete_sync_state("drive_page_token");
+                }
                 d.set_sync_state("sync_email", em);
                 d.set_sync_state("sync_enabled", "1");
             }
@@ -612,6 +628,18 @@ impl SyncService {
         }
     }
 
+    /// Drops the dead tokens so the UI offers sign-in again. Account, Drive folder and unsynced
+    /// events are kept, so sync resumes where it stopped.
+    fn expire_session(&self) {
+        storage::delete_secret(K_ACCESS_TOKEN);
+        storage::delete_secret(K_REFRESH_TOKEN);
+        storage::delete_secret(K_EXPIRES_AT);
+        if let Ok(mut st) = self.state.lock() {
+            st.signed_in = false;
+            st.last_status = None;
+        }
+    }
+
     fn valid_access_token(&self) -> Result<String, String> {
         let access = storage::get_secret(K_ACCESS_TOKEN).unwrap_or_default();
         let expires_at: u64 = storage::get_secret(K_EXPIRES_AT)
@@ -624,7 +652,10 @@ impl SyncService {
 
         let refresh = storage::get_secret(K_REFRESH_TOKEN)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "Phiên đăng nhập Google Drive đã hết hạn. Vui lòng đăng nhập lại.".to_string())?;
+            .ok_or_else(|| {
+                self.expire_session();
+                SESSION_EXPIRED.to_string()
+            })?;
         let client_id = storage::get_secret(K_CLIENT_ID)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "Thiếu Google OAuth Client ID.".to_string())?;
@@ -637,7 +668,13 @@ impl SyncService {
             ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
             ("grant_type", "refresh_token"),
-        ])?;
+        ])
+        .map_err(|e| {
+            if e == SESSION_EXPIRED {
+                self.expire_session();
+            }
+            e
+        })?;
         let new_access = json
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -1209,6 +1246,13 @@ fn post_token_form(form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
             .map_err(|e| format!("Lỗi đọc phản hồi OAuth: {e}")),
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
+            let revoked = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|e| e == "invalid_grant"))
+                .unwrap_or(false);
+            if revoked {
+                return Err(SESSION_EXPIRED.to_string());
+            }
             let short: String = body
                 .split_whitespace()
                 .collect::<Vec<_>>()

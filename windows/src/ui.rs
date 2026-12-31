@@ -3361,6 +3361,8 @@ impl MainWindow {
         let sync = &self.snapshot.sync;
         let sync_right = if sync.syncing {
             "Đang đồng bộ...".to_string()
+        } else if sync.needs_sign_in_again() {
+            "Cần đăng nhập lại".to_string()
         } else if let Some(t) = sync.last_sync_at {
             format!("Lần cuối {}", t.format("%H:%M:%S"))
         } else if sync.signed_in {
@@ -3414,7 +3416,9 @@ impl MainWindow {
             );
             sync_items.push(
                 Button::new()
-                    .content(if sync.has_oauth_creds {
+                    .content(if sync.has_oauth_creds && sync.needs_sign_in_again() {
+                        "Đăng nhập lại Google"
+                    } else if sync.has_oauth_creds {
                         "Đăng nhập Google Drive Sync"
                     } else {
                         "Đăng nhập Google Drive (cần lưu OAuth bên dưới)"
