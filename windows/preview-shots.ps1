@@ -51,7 +51,7 @@ function ClickName($name) {
   }
   Log "NOT FOUND: $name"
 }
-function Scroll($notches) {
+function Scroll([int]$notches) {
   MoveTo 1700 800
   [Win.Mouse]::mouse_event(0x0800, 0, 0, $notches * 120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
 }
