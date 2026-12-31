@@ -1413,7 +1413,7 @@ struct ControlCenterRootView: View {
 
     /// Laid out like the Display / Sound modules: small title on top, then icon + content + round buttons.
     private var topAppInfoContent: some View {
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.2"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.3"
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text("Usage Follow")

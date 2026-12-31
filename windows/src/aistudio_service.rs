@@ -1,4 +1,4 @@
-//! Google AI Studio Usage Tracking Service (Windows, v2.8.2).
+//! Google AI Studio Usage Tracking Service (Windows, v2.8.3).
 //! Tracks Google AI Studio independently from Antigravity & Gemini Web:
 //! 1) Browser Extension (`content_aistudio.js` on `aistudio.google.com`)
 //! 2) Google Cloud Monitoring API via OAuth (`generativelanguage.googleapis.com` RPD/RPM/429)

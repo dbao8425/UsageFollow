@@ -4,6 +4,23 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.8.3] - Chưa phát hành
+
+### Added
+- **Logo mới** cho ứng dụng macOS và Windows. Windows tự thay icon cũ ở khay hệ thống khi mở bản mới.
+- **Cài đặt macOS**: công tắc `Đồng bộ nội dung prompt` và lựa chọn `Giữ lịch sử trên máy` (90 ngày / 1 năm / Tất cả). App hỏi lại trước khi xoá các lượt cũ.
+
+### Changed
+- **Tài khoản và kết nối (Windows)** sắp xếp lại: mỗi tài khoản một thẻ có công tắc theo dõi và nút xoá, không lặp lại hạn mức đã có ở đầu trang, phần ít dùng nằm trong khung thu gọn.
+- **Bảng chi tiết (macOS)** dùng cùng màu và ngưỡng cảnh báo `80%` / `95%` với các thẻ.
+
+### Fixed
+- **Khung thu gọn trên Windows** mở ra rồi tự đóng lại ngay.
+- **Thứ tự lịch sử giữa hai máy (macOS & Windows)**: lượt ghi trên Windows bị xếp lệch theo múi giờ (7 giờ ở Việt Nam) và số lượt 5 giờ / 7 ngày có thể đếm sai. Các lượt cũ được sửa một lần khi mở app.
+- Trang chính trên Windows còn hàng trống nếu đóng app khi đang chỉnh sửa thẻ.
+
+---
+
 ## [2.8.2] - 2026-12-31
 
 ### Added
