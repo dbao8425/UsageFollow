@@ -49,6 +49,7 @@ struct ClaudeCodeLatestTurn: Sendable {
     let model: String
     let effort: String
     let promptContent: String?
+    let project: String?
 }
 
 struct ClaudeCodeLogSummary: Sendable {
@@ -429,27 +430,93 @@ enum ClaudeCodeLogReader {
         )
     }
 
-    private static func extractUserPrompt(_ obj: [String: Any]) -> String? {
-        if let msg = obj["message"] as? [String: Any] {
-            if let s = msg["content"] as? String {
-                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty && !clean.hasPrefix("<command-") && !clean.hasPrefix("<local-command") {
-                    return clean
+    /// What the user typed in one "user" log record, readable: typed text as is, attachments and shell commands
+    /// marked, wrappers added by Claude Code removed. nil when the record holds nothing from a turn.
+    enum LoggedPrompt: Equatable {
+        case text(String)
+        /// Written right after the prompt it belongs to.
+        case imageNote
+    }
+
+    static func loggedPrompt(_ obj: [String: Any]) -> LoggedPrompt? {
+        guard obj["isSidechain"] as? Bool != true, obj["isCompactSummary"] as? Bool != true else { return nil }
+        let content = (obj["message"] as? [String: Any])?["content"] ?? obj["content"]
+        var texts: [String] = []
+        var marks: [String] = []
+        if let s = content as? String {
+            texts = [s]
+        } else if let blocks = content as? [[String: Any]] {
+            for block in blocks {
+                switch block["type"] as? String {
+                case "text", nil: if let t = block["text"] as? String { texts.append(t) }
+                case "image": if !marks.contains("[Ảnh]") { marks.append("[Ảnh]") }
+                case "document": if !marks.contains("[File]") { marks.append("[File]") }
+                default: break
                 }
-            } else if let blocks = msg["content"] as? [[String: Any]] {
-                let texts = blocks.compactMap { b -> String? in
-                    if let t = b["type"] as? String, t != "text" { return nil }
-                    return b["text"] as? String
-                }
-                let joined = texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !joined.isEmpty { return joined }
             }
         }
-        if let s = obj["content"] as? String {
-            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty { return clean }
+        let raw = texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if obj["isMeta"] as? Bool == true { return raw.hasPrefix("[Image") ? .imageNote : nil }
+        let clean = ([readablePrompt(raw)] + marks).filter { !$0.isEmpty }.joined(separator: " ")
+        return clean.isEmpty ? nil : .text(clean)
+    }
+
+    static func readablePrompt(_ raw: String) -> String {
+        if raw.contains("<task-notification>") { return "Thông báo tự động" }
+        if raw.hasPrefix("<local-command") || raw.hasPrefix("[Request interrupted") { return "" }
+        func inner(_ tag: String) -> String? {
+            guard let open = raw.range(of: "<\(tag)>"),
+                  let close = raw.range(of: "</\(tag)>", range: open.upperBound..<raw.endIndex) else { return nil }
+            return raw[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return nil
+        if let command = inner("bash-input") { return "Lệnh: \(command)" }
+        if let name = inner("command-name") {
+            return "Lệnh: \(name) \(inner("command-args") ?? "")".trimmingCharacters(in: .whitespaces)
+        }
+        var text = raw
+        for pattern in [#"(?s)<system-reminder>.*?</system-reminder>"#, #"(?s)<!--.*?-->"#, #"</?pasted_content[^>]*>"#] {
+            text = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Prompts of one session with their times, and the folder it worked in.
+    struct SessionPrompts: Sendable {
+        var prompts: [(time: Date, text: String)] = []
+        var project: String?
+    }
+
+    static func readPrompts(sessionId: String) -> SessionPrompts? {
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude/projects", isDirectory: true)
+        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        guard let url = folders.map({ $0.appendingPathComponent("\(sessionId).jsonl") })
+                .first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var out = SessionPrompts()
+        content.enumerateLines { line, _ in
+            guard line.contains("\"type\":\"user\"") || out.project == nil,
+                  let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return }
+            if out.project == nil { out.project = projectName(cwd: obj["cwd"] as? String) }
+            guard obj["type"] as? String == "user", let time = parseISO8601(obj["timestamp"] as? String ?? "") else { return }
+            switch loggedPrompt(obj) {
+            case .text(let text): out.prompts.append((time, text))
+            case .imageNote: if let last = out.prompts.indices.last { out.prompts[last].text = withImageMark(out.prompts[last].text) }
+            case nil: break
+            }
+        }
+        return out
+    }
+
+    static func withImageMark(_ text: String) -> String { text.contains("[Ảnh]") ? text : text + " [Ảnh]" }
+
+    /// Claude Code works in a folder; its name is the project. Worktrees count as their repository.
+    static func projectName(cwd: String?) -> String? {
+        guard var path = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        if let range = path.range(of: "/.claude/worktrees/") { path = String(path[..<range.lowerBound]) }
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        // The Claude app gives chats without a folder a temporary "scratch-<date>-<id>" one.
+        return name.isEmpty || name == "/" || name.hasPrefix("scratch-") ? nil : name
     }
 
     /// Returns the most recent Claude Code CLI turn within `maxAgeSeconds`, including exact model, effort, and user prompt.
@@ -514,8 +581,10 @@ enum ClaudeCodeLogReader {
                 }
 
                 if recType == "user" {
-                    if let p = extractUserPrompt(obj) {
-                        lastPrompt = p
+                    switch loggedPrompt(obj) {
+                    case .text(let text): lastPrompt = text
+                    case .imageNote: lastPrompt = lastPrompt.map(withImageMark)
+                    case nil: break
                     }
                     return
                 }
@@ -550,7 +619,8 @@ enum ClaudeCodeLogReader {
                         title: title,
                         model: model,
                         effort: effort,
-                        promptContent: lastPrompt
+                        promptContent: lastPrompt,
+                        project: projectName(cwd: lastCwd)
                     )
                 }
             }

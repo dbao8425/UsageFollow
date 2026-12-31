@@ -120,6 +120,8 @@
     setTimeout(trySend, 500);
   }
 
+  window.__ufConversation.watch("AI Studio", () => ({ id: conversationId(), title: conversationTitle() }));
+
   // Capture Ctrl+Enter / Cmd+Enter inside prompt editor
   document.addEventListener(
     "keydown",

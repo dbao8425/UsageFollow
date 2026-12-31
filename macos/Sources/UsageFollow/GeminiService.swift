@@ -32,6 +32,8 @@ struct GeminiAccountState: Identifiable {
     var lastModel: String? = nil
     var lastEffort: String? = nil
     var limitWarning: String? = nil
+    /// "Google AI Pro"...
+    var plan: String? = nil
 }
 
 /// Manages Gemini accounts, rolling 5h/7d windows & API model checks (strictly separate quota pool from Antigravity).
@@ -90,7 +92,8 @@ final class GeminiService: ObservableObject {
                 promptCount24h: count24h,
                 lastModel: prev?.lastModel ?? latest?.model,
                 lastEffort: prev?.lastEffort ?? latest?.effort,
-                limitWarning: limitWarn
+                limitWarning: limitWarn,
+                plan: prev?.plan
             )
         }
     }
@@ -203,7 +206,9 @@ final class GeminiService: ObservableObject {
         sevenDayResetAt: String? = nil,
         sevenDayResetText: String? = nil,
         promptCount5h: Int? = nil,
-        promptCount7d: Int? = nil
+        promptCount7d: Int? = nil,
+        plan: String? = nil,
+        limitsComplete: Bool = false
     ) {
         let emailClean = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedEmail = (emailClean?.isEmpty == false) ? emailClean : nil
@@ -260,9 +265,10 @@ final class GeminiService: ObservableObject {
         }
 
         if !isSyncOnly {
-            let dbCount5h = db.countRecentEvents(provider: "Gemini", accountId: accountId, hours: 5)
-            let oldP = fiveHourPercent.map { max(0.0, round2($0 - 1.0)) } ?? min(99.0, Double(dbCount5h))
-            let newP = limitHit ? 100.0 : (fiveHourPercent ?? min(99.0, Double(dbCount5h + 1)))
+            // Only the last percentage Google reported; a prompt alone says nothing about the limit.
+            let known = fiveHourPercent ?? accounts.first { $0.id == accountId }?.fiveHourPercent ?? 0
+            let newP = limitHit ? 100.0 : known
+            let oldP = newP
             let effectivePrompt = limitHit ? (limitMessage ?? promptContent) : promptContent
 
             db.recordEvent(
@@ -298,9 +304,12 @@ final class GeminiService: ObservableObject {
             acct.label = resolvedLabel
             if let resolvedEmail { acct.email = resolvedEmail }
             if let fiveHourPercent { acct.fiveHourPercent = min(max(fiveHourPercent, 0.0), 100.0) }
+            else if limitsComplete { acct.fiveHourPercent = nil }
             if !fhReset.isEmpty { acct.fiveHourResetText = fhReset }
             if let sevenDayPercent { acct.sevenDayPercent = min(max(sevenDayPercent, 0.0), 100.0) }
+            else if limitsComplete { acct.sevenDayPercent = nil }
             if !sdReset.isEmpty { acct.sevenDayResetText = sdReset }
+            if let plan, !plan.isEmpty { acct.plan = plan }
             acct.promptCount5h = count5hAfter
             acct.promptCount7d = count7dAfter
             acct.promptCount24h = count24hAfter

@@ -26,6 +26,7 @@ mod tile_grid;
 mod ui;
 mod updater;
 mod usage_service;
+mod web_ai;
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -445,7 +445,8 @@ final class SyncService: ObservableObject {
                         remaining_percent: ev.remainingPercent,
                         resets_at: ev.resetsAt,
                         device_id: ev.deviceId.isEmpty ? db.localDeviceId : ev.deviceId,
-                        device_name: ev.deviceName.isEmpty ? db.localDeviceName : ev.deviceName
+                        device_name: ev.deviceName.isEmpty ? db.localDeviceName : ev.deviceName,
+                        project: ev.project
                     )
                     if let lineData = try? encoder.encode(payload) {
                         appendData.append(lineData)

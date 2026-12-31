@@ -34,6 +34,8 @@ struct ClaudeAccountState: Identifiable {
     var lastUpdated: Date?
     var lastWebSync: Date? = nil
     var usage: UsageResponse?
+    /// "Pro", "Max 5x", "Team"...
+    var plan: String? = nil
 }
 
 private struct ConversationSnapshot: Sendable {
@@ -44,6 +46,7 @@ private struct ConversationSnapshot: Sendable {
     let promptContent: String?
     let updatedAt: Date?
     let surfaceOverride: String?
+    var project: String? = nil
 }
 
 @MainActor
@@ -69,6 +72,7 @@ final class UsageService: ObservableObject {
         self.db = db
         loadAccounts()
         refreshLocalCodeLogs()
+        repairClaudeCodeHistory()
     }
 
     func refreshLocalCodeLogs() {
@@ -77,6 +81,27 @@ final class UsageService: ObservableObject {
             await MainActor.run { [weak self] in
                 self?.localCodeSummary = summary
             }
+        }
+    }
+
+    /// Up to v2.8.2 notes that Claude Code writes after a prompt replaced the prompt itself. Restores what was
+    /// typed from the logs still on this Mac, and adds the project. Runs once.
+    private func repairClaudeCodeHistory() {
+        let key = "claude_code_history_repaired"
+        guard db.getSyncState(key) == nil else { return }
+        let events = db.claudeCodeEvents()
+        Task.detached(priority: .utility) { [db] in
+            for (sessionId, events) in Dictionary(grouping: events, by: { $0.conversationId ?? "" }) {
+                guard let session = ClaudeCodeLogReader.readPrompts(sessionId: sessionId) else { continue }
+                await MainActor.run { _ = db.syncConversationProject(conversationId: sessionId, project: session.project) }
+                for event in events {
+                    guard let time = ISO8601DateFormatter().date(from: event.timestamp),
+                          let prompt = session.prompts.last(where: { $0.time <= time })?.text,
+                          event.promptContent.map({ $0.hasPrefix("<") || $0.hasPrefix("[Image") }) ?? true else { continue }
+                    await MainActor.run { db.replacePrompt(eventId: event.id, with: prompt) }
+                }
+            }
+            await MainActor.run { db.setSyncState(key, "1"); db.reloadCache() }
         }
     }
 
@@ -104,7 +129,8 @@ final class UsageService: ObservableObject {
                 loading: prev?.loading ?? false,
                 error: prev?.error,
                 lastUpdated: prev?.lastUpdated,
-                usage: prev?.usage
+                usage: prev?.usage,
+                plan: prev?.plan
             )
         }
     }
@@ -246,10 +272,12 @@ final class UsageService: ObservableObject {
 
             await checkAndLogChanges(acct: acct, orgId: org, key: key, newUsage: decoded)
 
+            let plan = acct.plan == nil ? await fetchPlan(orgId: org, key: key) : acct.plan
             let now = Date()
             updateAccount(id: acct.id) {
                 $0.loading = false
                 $0.orgId = org
+                $0.plan = plan
                 if let fetchedEmail { $0.email = fetchedEmail }
                 $0.usage = decoded
                 $0.lastUpdated = now
@@ -278,7 +306,9 @@ final class UsageService: ObservableObject {
         conversationId: String?,
         conversationTitle: String?,
         promptContent: String?,
-        surface: String?
+        surface: String?,
+        plan: String? = nil,
+        limitsComplete: Bool = false
     ) {
         let orgClean = orgId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let emailClean = email?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -334,7 +364,7 @@ final class UsageService: ObservableObject {
                 resets_at: fhResetClean ?? prevUsage?.five_hour?.resets_at
             )
         } else {
-            newFiveHour = prevUsage?.five_hour
+            newFiveHour = limitsComplete ? nil : prevUsage?.five_hour
         }
 
         let newSevenDay: UsageLimit?
@@ -345,7 +375,7 @@ final class UsageService: ObservableObject {
                 resets_at: sdResetClean ?? prevUsage?.seven_day?.resets_at
             )
         } else {
-            newSevenDay = prevUsage?.seven_day
+            newSevenDay = limitsComplete ? nil : prevUsage?.seven_day
         }
 
         let mergedUsage = UsageResponse(
@@ -370,6 +400,7 @@ final class UsageService: ObservableObject {
 
         let now = Date()
         accounts[targetIdx].usage = mergedUsage
+        if let plan = plan?.nilIfEmpty { accounts[targetIdx].plan = plan }
         accounts[targetIdx].lastUpdated = now
         accounts[targetIdx].lastWebSync = now
         accounts[targetIdx].loading = false
@@ -408,7 +439,8 @@ final class UsageService: ObservableObject {
                         conversationTitle: ct.title,
                         promptContent: ct.promptContent,
                         updatedAt: ct.timestamp,
-                        surfaceOverride: "Claude Code CLI"
+                        surfaceOverride: "Claude Code CLI",
+                        project: ct.project
                     )
                 } else {
                     enrichedSnap = webSnap
@@ -422,8 +454,9 @@ final class UsageService: ObservableObject {
             let resolvedPrompt = incomingPrompt ?? enrichedSnap?.promptContent
             let resolvedSurface = enrichedSnap?.surfaceOverride ?? incomingSurface
 
-            if let cid = resolvedConvId, let t = resolvedTitle {
-                self.db.syncConversationTitle(conversationId: cid, title: t)
+            self.db.syncConversationTitle(conversationId: resolvedConvId, title: resolvedTitle)
+            if incomingConvId == nil || incomingConvId == enrichedSnap?.conversationId {
+                self.db.syncConversationProject(conversationId: resolvedConvId, project: enrichedSnap?.project)
             }
 
             if delta5h, let p5 = prev5h, let fh = mergedUsage.five_hour {
@@ -498,12 +531,15 @@ final class UsageService: ObservableObject {
                     conversationTitle: ct.title,
                     promptContent: ct.promptContent,
                     updatedAt: ct.timestamp,
-                    surfaceOverride: "Claude Code CLI"
+                    surfaceOverride: "Claude Code CLI",
+                    project: ct.project
                 )
             } else {
                 snapshot = webSnap
             }
         }
+        db.syncConversationTitle(conversationId: snapshot?.conversationId, title: snapshot?.conversationTitle)
+        db.syncConversationProject(conversationId: snapshot?.conversationId, project: snapshot?.project)
         let frontSurface = (fhDeltaTriggered || sdDeltaTriggered) ? SurfaceDetector.detectSurface(for: "Claude") : "Claude (Web/Desktop)"
         let surface: String = {
             // If Claude Code wrote a turn within the last 45s, trust Claude Code CLI
@@ -655,7 +691,9 @@ final class UsageService: ObservableObject {
                 conversationTitle: title,
                 promptContent: promptContent,
                 updatedAt: msgUpdatedAt ?? detailUpdatedAt,
-                surfaceOverride: nil
+                surfaceOverride: nil,
+                project: (detail["project"] as? [String: Any])?["name"] as? String
+                    ?? (latest["project"] as? [String: Any])?["name"] as? String
             )
         } catch {
             return nil
@@ -682,7 +720,14 @@ final class UsageService: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty { return joined }
         }
-        return nil
+        // Only files were sent: name them instead of leaving the prompt empty.
+        var names: [String] = []
+        for key in ["attachments", "files", "files_v2"] {
+            for file in msg[key] as? [[String: Any]] ?? [] {
+                if let name = file["file_name"] as? String, !name.isEmpty, !names.contains(name) { names.append(name) }
+            }
+        }
+        return names.isEmpty ? nil : "[Gửi file: \(names.joined(separator: ", "))]"
     }
 
     private static func hasThinkingContent(_ msg: [String: Any]?) -> Bool {
@@ -753,6 +798,23 @@ final class UsageService: ObservableObject {
             email = await fetchAccountEmail(key: key)
         }
         return (id, email)
+    }
+
+    private func fetchPlan(orgId: String, key: String) async -> String? {
+        guard let data = try? await get("https://claude.ai/api/organizations", key),
+              let orgs = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let org = orgs.first(where: { $0["uuid"] as? String == orgId }) else { return nil }
+        return Self.planName(capabilities: org["capabilities"] as? [String] ?? [], tier: org["rate_limit_tier"] as? String)
+    }
+
+    static func planName(capabilities: [String], tier: String?) -> String? {
+        let tier = tier ?? ""
+        if capabilities.contains("claude_max") || tier.contains("max") {
+            return tier.contains("20x") ? "Max 20x" : tier.contains("5x") ? "Max 5x" : "Max"
+        }
+        if capabilities.contains("claude_pro") { return "Pro" }
+        if capabilities.contains("raven") { return "Team" }
+        return capabilities.contains("chat") ? "Free" : nil
     }
 
     private func fetchAccountEmail(key: String) async -> String? {

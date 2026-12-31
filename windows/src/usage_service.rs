@@ -90,6 +90,8 @@ pub struct ClaudeAccountState {
     pub error: Option<String>,
     pub last_updated: Option<DateTime<Local>>,
     pub last_web_sync: Option<DateTime<Local>>,
+    /// "Pro", "Max 5x", "Team"...
+    pub plan: Option<String>,
     pub usage: Option<UsageResponse>,
     last_five_hour_percent: Option<f64>,
     last_seven_day_percent: Option<f64>,
@@ -109,6 +111,7 @@ impl ClaudeAccountState {
             error: None,
             last_updated: Some(Local::now()),
             last_web_sync: None,
+            plan: Some("Pro".to_string()),
             usage: Some(UsageResponse {
                 five_hour: limit(16.0),
                 seven_day: limit(7.0),
@@ -134,6 +137,7 @@ impl ClaudeAccountState {
             last_updated: None,
             last_web_sync: None,
             usage: None,
+            plan: None,
             last_five_hour_percent: None,
             last_seven_day_percent: None,
         }
@@ -165,6 +169,7 @@ struct ConversationMeta {
     conversation_id: Option<String>,
     conversation_title: Option<String>,
     prompt_content: Option<String>,
+    project: Option<String>,
 }
 
 impl UsageService {
@@ -432,6 +437,7 @@ impl UsageService {
                     );
                 }
 
+                self.refresh_plan(id, &org_id, &key);
                 if let Ok(mut st) = self.state.lock() {
                     if let Some(acct) = st.iter_mut().find(|a| a.id == *id) {
                         acct.org_id = Some(org_id);
@@ -689,6 +695,14 @@ impl UsageService {
         let Ok(db) = self.db.lock() else {
             return;
         };
+        if let Some((meta, cid)) = conv_meta.as_ref().and_then(|m| m.conversation_id.as_ref().map(|c| (m, c))) {
+            if let Some(title) = &meta.conversation_title {
+                db.sync_conversation_title(cid, title);
+            }
+            if let Some(project) = &meta.project {
+                db.sync_conversation_project(cid, project);
+            }
+        }
 
         if delta_5h {
             if let (Some(prev), Some(fh)) = (prev_5h, &usage.five_hour) {
@@ -743,6 +757,51 @@ impl UsageService {
                     new_percent: sd.percent(),
                     resets_at: sd.resets_at.clone(),
                 });
+            }
+        }
+    }
+
+    /// Plan name and, when the page listed every limit of the plan, removal of those it no longer has.
+    pub fn apply_web_plan(&self, org_id: Option<&str>, plan: Option<&str>, missing_5h: bool, missing_7d: bool) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let Some(acct) = st.iter_mut().find(|a| a.org_id.is_some() && a.org_id.as_deref() == org_id) else {
+            return;
+        };
+        if let Some(plan) = plan.filter(|p| !p.trim().is_empty()) {
+            acct.plan = Some(plan.to_string());
+        }
+        if let Some(usage) = acct.usage.as_mut() {
+            if missing_5h {
+                usage.five_hour = None;
+            }
+            if missing_7d {
+                usage.seven_day = None;
+            }
+        }
+    }
+
+    /// Reads the plan once per run; it hardly ever changes.
+    fn refresh_plan(&self, id: &str, org_id: &str, key: &str) {
+        let known = self
+            .state
+            .lock()
+            .is_ok_and(|st| st.iter().any(|a| a.id == id && a.plan.is_some()));
+        if known {
+            return;
+        }
+        let plan = Self::http_get_json("https://claude.ai/api/organizations", key)
+            .ok()
+            .and_then(|orgs| {
+                orgs.as_array()?
+                    .iter()
+                    .find(|o| o.get("uuid").and_then(|v| v.as_str()) == Some(org_id))
+                    .and_then(plan_name)
+            });
+        if let (Some(plan), Ok(mut st)) = (plan, self.state.lock()) {
+            if let Some(acct) = st.iter_mut().find(|a| a.id == id) {
+                acct.plan = Some(plan);
             }
         }
     }
@@ -819,6 +878,12 @@ impl UsageService {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        // Only the list names the project; the conversation itself has just its id.
+        let project = first
+            .get("project")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
             .map(str::to_string);
         let list_model = first.get("model").and_then(|v| v.as_str());
 
@@ -943,6 +1008,7 @@ impl UsageService {
             conversation_id: Some(uuid),
             conversation_title: title,
             prompt_content,
+            project,
         })
     }
 
@@ -1043,6 +1109,49 @@ fn extract_message_text(msg: &serde_json::Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| attached_file_names(msg))
+}
+
+/// Only files were sent: name them instead of leaving the prompt empty.
+fn attached_file_names(msg: &serde_json::Value) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for key in ["attachments", "files", "files_v2"] {
+        for file in msg.get(key).and_then(|v| v.as_array()).into_iter().flatten() {
+            if let Some(name) = file.get("file_name").and_then(|v| v.as_str()) {
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    (!names.is_empty()).then(|| format!("[Gửi file: {}]", names.join(", ")))
+}
+
+fn plan_name(org: &serde_json::Value) -> Option<String> {
+    let has = |cap: &str| {
+        org.get("capabilities")
+            .and_then(|c| c.as_array())
+            .is_some_and(|caps| caps.iter().any(|v| v.as_str() == Some(cap)))
+    };
+    let tier = org.get("rate_limit_tier").and_then(|v| v.as_str()).unwrap_or("");
+    let plan = if has("claude_max") || tier.contains("max") {
+        if tier.contains("20x") {
+            "Max 20x"
+        } else if tier.contains("5x") {
+            "Max 5x"
+        } else {
+            "Max"
+        }
+    } else if has("claude_pro") {
+        "Pro"
+    } else if has("raven") {
+        "Team"
+    } else if has("chat") {
+        "Free"
+    } else {
+        return None;
+    };
+    Some(plan.to_string())
 }
 
 /// Formats raw Claude model IDs (e.g. "claude-opus-4-5-20251101") into "Claude Opus 4.5".

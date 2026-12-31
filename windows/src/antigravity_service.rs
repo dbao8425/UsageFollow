@@ -1783,6 +1783,7 @@ fn backfill_conversation_titles_from_disk(db: &UsageDatabase) {
     };
     let agy_dir = PathBuf::from(home).join(".gemini").join("antigravity");
     let mut map: HashMap<String, String> = HashMap::new();
+    let mut projects: HashMap<String, String> = HashMap::new();
 
     let db_path = agy_dir.join("conversation_summaries.db");
     if db_path.is_file() {
@@ -1791,14 +1792,18 @@ fn backfill_conversation_titles_from_disk(db: &UsageDatabase) {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''",
+                "SELECT conversation_id, title, workspace_uris FROM conversation_summaries",
             ) {
                 if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
                 }) {
                     for row in rows.flatten() {
                         let cid = row.0.trim().to_string();
                         let t = row.1.trim().to_string();
+                        // The project is the folder the conversation works in.
+                        if let Some(folder) = workspace_folder(&row.2) {
+                            projects.insert(cid.clone(), folder);
+                        }
                         if !cid.is_empty() && !t.is_empty() {
                             map.insert(cid, t);
                         }
@@ -1825,6 +1830,31 @@ fn backfill_conversation_titles_from_disk(db: &UsageDatabase) {
     for (cid, title) in map {
         db.sync_conversation_title(&cid, &title);
     }
+    for (cid, project) in projects {
+        db.sync_conversation_project(&cid, &project);
+    }
+}
+
+/// Last folder of the first `file://` address in Antigravity's JSON list, percent-decoded.
+fn workspace_folder(uris: &str) -> Option<String> {
+    let list: Vec<String> = serde_json::from_str(uris).ok()?;
+    let name = list.first()?.trim_end_matches('/').rsplit('/').next()?.as_bytes().to_vec();
+    let mut out = Vec::with_capacity(name.len());
+    let mut i = 0;
+    while i < name.len() {
+        let hex = name.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()).filter(|_| name[i] == b'%') {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(name[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|n| n.len() > 1 && !n.ends_with(':'))
 }
 
 fn read_conversation_summary_title(conv_id: &str) -> Option<String> {
@@ -3167,4 +3197,16 @@ fn build_cloud_model_quota(
         reset_text,
         reset_text_short,
     })
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::workspace_folder;
+
+    #[test]
+    fn folder_name_from_uri() {
+        assert_eq!(workspace_folder(r#"["file:///c%3A/Work/My%20App"]"#).as_deref(), Some("My App"));
+        assert_eq!(workspace_folder(r#"["file:///d:/D%E1%BB%B1%20%C3%A1n/"]"#).as_deref(), Some("Dự án"));
+        assert_eq!(workspace_folder("[]"), None);
+    }
 }

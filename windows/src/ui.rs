@@ -1760,6 +1760,14 @@ fn notice_bar(notice: &Option<(bool, String)>) -> Option<View> {
     )
 }
 
+fn with_plan(plan: Option<&str>, status: &str) -> String {
+    let Some(plan) = plan.map(str::trim).filter(|p| !p.is_empty()) else {
+        return status.to_string();
+    };
+    let (first, rest) = plan.split_at(plan.chars().next().map_or(0, char::len_utf8));
+    format!("Gói {}{rest} · {status}", first.to_uppercase())
+}
+
 fn updated_text(time: Option<chrono::DateTime<chrono::Local>>, fallback: &str) -> String {
     time.map_or_else(|| fallback.to_string(), |t| format!("Cập nhật {}", t.format("%H:%M")))
 }
@@ -1803,7 +1811,7 @@ fn event_row(ev: &UsageEvent, own_device_id: &str) -> View {
     } else {
         String::new()
     };
-    let mut details = vec![ev.model.as_str(), ev.effort.as_str()];
+    let mut details = vec![ev.project.as_deref().unwrap_or(""), ev.model.as_str(), ev.effort.as_str()];
     details.retain(|d| !d.trim().is_empty() && *d != ev.provider);
     let age = format_relative_iso(&ev.timestamp);
     details.push(&age);
@@ -1927,7 +1935,7 @@ impl MainWindow {
                         .map(|d| d.count_provider_events(web.name(), hours))
                         .unwrap_or(0)
                 };
-                home_ui::web_quota(turns(5), turns(168))
+                home_ui::web_quota(&crate::web_ai::status(web.name()), turns(5), turns(168))
             }
         }
     }
@@ -2230,12 +2238,12 @@ impl MainWindow {
             } else {
                 String::new()
             };
-            let sub = format!(
-                "{} · {} · {}",
-                event.model,
-                event.effort,
-                format_relative_iso(&event.timestamp)
-            );
+            let age = format_relative_iso(&event.timestamp);
+            let sub = [event.project.as_deref().unwrap_or(""), &event.model, &event.effort, &age]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             rows.push(
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
@@ -2461,6 +2469,7 @@ impl MainWindow {
             } else {
                 updated_text(acct.last_updated, "Đã kết nối")
             };
+            let status = with_plan(acct.plan.as_deref(), &status);
             let mut rows = vec![account_row(
                 &acct.label,
                 &two_lines(acct.email.as_deref(), &status),
@@ -2761,10 +2770,7 @@ impl MainWindow {
         } else {
             "Chưa đăng nhập".to_string()
         };
-        let status = match st.plan.as_deref() {
-            Some(plan) if st.signed_in => format!("Gói {plan} · {status}"),
-            _ => status,
-        };
+        let status = with_plan(st.plan.as_deref().filter(|_| st.signed_in), &status);
         let button = if st.signed_in {
             Button::new()
                 .content("Đăng xuất")
@@ -2813,6 +2819,7 @@ impl MainWindow {
             } else {
                 "Gemini Web"
             };
+            let status = &with_plan(acct.plan.as_deref(), status);
             let mut rows = vec![account_row(
                 &acct.label,
                 &two_lines(acct.email.as_deref(), status),

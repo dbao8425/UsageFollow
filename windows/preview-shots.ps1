@@ -40,11 +40,12 @@ function ClickName($name) {
   foreach ($try in 1..6) {
     $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $owner)
     foreach ($window in $windows) {
-      # Controls before plain labels that share the same name.
-      $items = $window.FindAll('Descendants', $condition) | Sort-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text }
+      # Buttons and lists first: a label or a whole expander can share the same name.
+      $items = $window.FindAll('Descendants', $condition) | Sort-Object { @('ControlType.Button', 'ControlType.ComboBox', 'ControlType.ListItem').IndexOf($_.Current.ControlType.ProgrammaticName) -lt 0 }, { $_.Current.BoundingRectangle.Height }
       foreach ($item in $items) {
         $box = $item.Current.BoundingRectangle
-        if (-not $item.Current.IsOffscreen -and $box.Width -gt 0) {
+        $bottom = $screen.Height - 70 # above the taskbar
+        if (-not $item.Current.IsOffscreen -and $box.Width -gt 0 -and $box.Y + $box.Height / 2 -lt $bottom) {
           Click ([int]($box.X + $box.Width / 2)) ([int]($box.Y + $box.Height / 2)); return
         }
       }

@@ -46,6 +46,18 @@ final class IngestServer: ObservableObject {
         let prompt_count_7d: Int?
         let antigravity_ls_address: String?
         let antigravity_csrf_token: String?
+        let project_name: String?
+        let plan_name: String?
+        let limit_window_seconds: Int?
+        /// True when the page shows every limit the plan has, so a missing one does not exist.
+        let limits_complete: Bool?
+    }
+
+    /// Later news about a conversation: its real title or its project.
+    struct ConversationPayload: Decodable {
+        let conversation_id: String
+        let conversation_title: String?
+        let project_name: String?
     }
 
     func start(
@@ -237,6 +249,20 @@ final class IngestServer: ObservableObject {
             return
         }
 
+        if method == "POST" && path == "/api/conversation" {
+            let bodyData = data.subdata(in: endIdx..<min(data.count, endIdx + contentLength))
+            guard let payload = try? JSONDecoder().decode(ConversationPayload.self, from: bodyData) else {
+                Self.writeResponse(fd: fd, status: "400 Bad Request", body: #"{"error":"Invalid JSON"}"#)
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.db?.syncConversationTitle(conversationId: payload.conversation_id, title: payload.conversation_title)
+                self?.db?.syncConversationProject(conversationId: payload.conversation_id, project: payload.project_name)
+            }
+            Self.writeResponse(fd: fd, status: "200 OK", body: #"{"ok":true}"#)
+            return
+        }
+
         if method == "POST" && path == "/api/ingest" {
             let bodyData = data.subdata(in: endIdx..<min(data.count, endIdx + contentLength))
             guard let payload = try? JSONDecoder().decode(IngestPayload.self, from: bodyData) else {
@@ -260,6 +286,7 @@ final class IngestServer: ObservableObject {
             DiagLog.log("ingest real-usage provider=\(p.provider ?? "?") 5h=\(p.five_hour_percent.map { String($0) } ?? "-") 7d=\(p.seven_day_percent.map { String($0) } ?? "-")")
         }
         let provider = (p.provider ?? "Gemini").trimmingCharacters(in: .whitespacesAndNewlines)
+        db?.syncConversationProject(conversationId: p.conversation_id, project: p.project_name)
 
         if provider.caseInsensitiveCompare("Gemini") == .orderedSame {
             geminiService?.ingestWebEvent(
@@ -281,7 +308,9 @@ final class IngestServer: ObservableObject {
                 sevenDayResetAt: p.seven_day_reset_at,
                 sevenDayResetText: p.seven_day_reset_text,
                 promptCount5h: p.prompt_count_5h,
-                promptCount7d: p.prompt_count_7d
+                promptCount7d: p.prompt_count_7d,
+                plan: p.plan_name,
+                limitsComplete: p.limits_complete ?? false
             )
         } else if provider.caseInsensitiveCompare("Claude") == .orderedSame {
             claudeService?.ingestWebUsage(
@@ -297,7 +326,9 @@ final class IngestServer: ObservableObject {
                 conversationId: p.conversation_id,
                 conversationTitle: p.conversation_title,
                 promptContent: p.prompt_content,
-                surface: p.surface
+                surface: p.surface,
+                plan: p.plan_name,
+                limitsComplete: p.limits_complete ?? false
             )
         } else if provider.caseInsensitiveCompare("ChatGPT") == .orderedSame {
             chatgptService?.ingestWebPrompt(
@@ -333,7 +364,9 @@ final class IngestServer: ObservableObject {
                 surface: p.surface,
                 limitHit: p.limit_hit ?? false,
                 limitMessage: p.limit_message,
-                percent: p.five_hour_percent
+                percent: p.five_hour_percent,
+                windowSeconds: p.limit_window_seconds,
+                plan: p.plan_name
             )
         } else if provider.caseInsensitiveCompare("Antigravity") == .orderedSame {
             agyService?.ingestHookEvent(

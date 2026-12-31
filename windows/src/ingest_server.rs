@@ -53,6 +53,19 @@ struct IngestPayload {
     prompt_count_7d: Option<usize>,
     antigravity_ls_address: Option<String>,
     antigravity_csrf_token: Option<String>,
+    project_name: Option<String>,
+    plan_name: Option<String>,
+    /// True when the page shows every limit the plan has, so a missing one does not exist.
+    limits_complete: Option<bool>,
+    limit_window_seconds: Option<i64>,
+}
+
+/// Later news about a conversation: its real title or its project.
+#[derive(Debug, Deserialize)]
+struct ConversationPayload {
+    conversation_id: String,
+    conversation_title: Option<String>,
+    project_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +209,31 @@ fn handle_client(
         return;
     }
 
+    if method == "POST" && path == "/api/conversation" {
+        let mut body_buf = vec![0u8; content_length];
+        let read = content_length == 0 || reader.read_exact(&mut body_buf).is_ok();
+        match serde_json::from_slice::<ConversationPayload>(&body_buf) {
+            Ok(p) if read => {
+                if let Ok(d) = db.lock() {
+                    if let Some(title) = &p.conversation_title {
+                        d.sync_conversation_title(&p.conversation_id, title);
+                    }
+                    if let Some(project) = &p.project_name {
+                        d.sync_conversation_project(&p.conversation_id, project);
+                    }
+                }
+                write_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
+            }
+            _ => write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Invalid JSON"}"#,
+            ),
+        }
+        return;
+    }
+
     if method == "POST" && path == "/api/ingest" {
         let mut body_buf = vec![0u8; content_length];
         if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
@@ -229,6 +267,14 @@ fn handle_client(
         }
 
         let provider = payload.provider.as_deref().unwrap_or("Gemini");
+        if let (Some(cid), Some(project)) = (&payload.conversation_id, &payload.project_name) {
+            if let Ok(d) = db.lock() {
+                d.sync_conversation_project(cid, project);
+            }
+        }
+        let complete = payload.limits_complete.unwrap_or(false);
+        let missing_5h = complete && payload.five_hour_percent.is_none();
+        let missing_7d = complete && payload.seven_day_percent.is_none();
         if provider.eq_ignore_ascii_case("Claude") {
             claude_svc.ingest_web_usage(
                 payload.org_id.as_deref(),
@@ -244,6 +290,12 @@ fn handle_client(
                 payload.conversation_title.as_deref(),
                 payload.prompt_content.as_deref(),
                 payload.surface.as_deref(),
+            );
+            claude_svc.apply_web_plan(
+                payload.org_id.as_deref(),
+                payload.plan_name.as_deref(),
+                missing_5h,
+                missing_7d,
             );
         } else if provider.eq_ignore_ascii_case("Antigravity") {
             agy_svc.ingest_hook_event(
@@ -280,6 +332,18 @@ fn handle_client(
                 "deepseek" => "DeepSeek",
                 _ => "Qwen",
             };
+            let limit_hit = payload.limit_hit.unwrap_or(false);
+            let has_prompt = payload.prompt_content.as_deref().is_some_and(|p| !p.trim().is_empty());
+            crate::web_ai::update(
+                canon,
+                payload.five_hour_percent,
+                payload.limit_window_seconds,
+                payload.limit_message.as_deref(),
+                limit_hit,
+                has_prompt,
+            );
+            // A status message alone is not a turn.
+            let is_turn = has_prompt || limit_hit;
             if let Ok(d) = db.lock() {
                 if let (Some(cid), Some(t)) = (
                     payload.conversation_id.as_deref(),
@@ -292,15 +356,9 @@ fn handle_client(
                         d.sync_conversation_title(cid, t);
                     }
                 }
-                let cnt = d.count_provider_events(canon, 5);
-                let new_p = if payload.limit_hit.unwrap_or(false) {
-                    100.0
-                } else {
-                    payload
-                        .five_hour_percent
-                        .unwrap_or_else(|| ((cnt + 1) as f64 * 4.0).min(95.0))
-                };
-                let old_p = (new_p - 4.0).max(0.0);
+                // The history keeps real percentages only; without one the event is just a turn.
+                let known = if limit_hit { 100.0 } else { payload.five_hour_percent.unwrap_or(0.0) };
+                if is_turn {
                 d.record_event_allow_zero(crate::db::NewUsageEvent {
                     provider: canon.to_string(),
                     account_id: format!("{}:web", canon.to_ascii_lowercase()),
@@ -324,10 +382,11 @@ fn handle_client(
                         .as_deref()
                         .unwrap_or(&format!("Web ({canon})"))
                         .to_string(),
-                    old_percent: old_p,
-                    new_percent: new_p,
+                    old_percent: known,
+                    new_percent: known,
                     resets_at: None,
                 });
+                }
             }
         } else if provider.eq_ignore_ascii_case("ChatGPT") {
             chatgpt_svc.ingest_web_prompt(
@@ -358,6 +417,12 @@ fn handle_client(
                 payload.seven_day_reset_text.as_deref(),
                 payload.prompt_count_5h,
                 payload.prompt_count_7d,
+            );
+            gemini_svc.apply_web_plan(
+                payload.account_email.as_deref(),
+                payload.plan_name.as_deref(),
+                missing_5h,
+                missing_7d,
             );
         }
 

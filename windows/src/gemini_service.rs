@@ -45,6 +45,8 @@ pub struct GeminiAccountState {
     pub seven_day_reset_text: String,
     pub last_model: Option<String>,
     pub last_effort: Option<String>,
+    /// "Plus", "Pro"...
+    pub plan: Option<String>,
     pub limit_warning: Option<String>,
 }
 
@@ -73,6 +75,7 @@ impl GeminiAccountState {
             seven_day_reset_text: String::new(),
             last_model: None,
             last_effort: None,
+            plan: None,
             limit_warning: None,
         };
         if let Some(d) = db {
@@ -242,6 +245,7 @@ impl GeminiService {
                 seven_day_reset_text: String::new(),
                 last_model: None,
                 last_effort: None,
+                plan: None,
                 limit_warning: None,
             });
 
@@ -371,6 +375,28 @@ impl GeminiService {
         self.notify();
     }
 
+    /// Plan name and, when the page listed every limit of the plan, removal of those it no longer has.
+    pub fn apply_web_plan(&self, email: Option<&str>, plan: Option<&str>, missing_5h: bool, missing_7d: bool) {
+        let id = match email.map(str::trim).filter(|e| !e.is_empty()) {
+            Some(e) => format!("gemini:{}", e.to_lowercase()),
+            None => "gemini:web".to_string(),
+        };
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if let Some(acct) = st.accounts.iter_mut().find(|a| a.id == id) {
+            if let Some(plan) = plan.filter(|p| !p.trim().is_empty()) {
+                acct.plan = Some(plan.to_string());
+            }
+            if missing_5h {
+                acct.five_hour_percent = None;
+            }
+            if missing_7d {
+                acct.seven_day_percent = None;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_web_event(
         &self,
@@ -467,22 +493,17 @@ impl GeminiService {
                 created_at: Local::now().to_rfc3339(),
             });
 
-            if should_record_event {
-                let count_5h_db = db.count_recent_events("Gemini", &account_id, 5);
-                let mut old_p = prev_5h_state.unwrap_or(0.0);
-                let mut new_p = if limit_hit {
-                    100.0
-                } else if let Some(p) = five_hour_percent {
-                    p.clamp(0.0, 100.0)
-                } else {
-                    ((count_5h_db + 1) as f64).min(99.0)
-                };
-                if ((new_p - old_p) * 100.0).round().abs() / 100.0 < 0.05 {
-                    old_p = (new_p - 0.05).max(0.0);
-                    if ((new_p - old_p) * 100.0).round().abs() / 100.0 < 0.05 {
-                        new_p = (old_p + 0.05).min(100.0);
-                    }
+            if let (Some(cid), Some(title)) = (conversation_id, conversation_title) {
+                if Some(title) != prompt_content {
+                    db.sync_conversation_title(cid, title);
                 }
+            }
+
+            if should_record_event {
+                // Only the last percentage Google reported; a prompt alone says nothing about the limit.
+                let known = five_hour_percent.or(prev_5h_state).unwrap_or(0.0).clamp(0.0, 100.0);
+                let new_p = if limit_hit { 100.0 } else { known };
+                let old_p = new_p;
 
                 let effective_prompt = if limit_hit {
                     limit_message.or(prompt_content)
@@ -490,7 +511,7 @@ impl GeminiService {
                     prompt_content
                 };
 
-                let _ = db.record_event(NewUsageEvent {
+                let _ = db.record_event_allow_zero(NewUsageEvent {
                     provider: "Gemini".to_string(),
                     account_id: account_id.clone(),
                     account_label: resolved_label.clone(),
@@ -601,6 +622,7 @@ impl GeminiService {
                         } else {
                             Some(effort_clean)
                         },
+                        plan: None,
                         limit_warning: if limit_hit {
                             limit_message.map(str::to_string)
                         } else {

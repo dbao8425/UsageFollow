@@ -40,19 +40,20 @@
   function emit(text) {
     const now = Date.now();
     if (!text) return;
-    if (text === lastSentText && now - lastSentAt < 1500) return; // Enter + click double-fire
+    if (text === lastSentText && now - lastSentAt < 8000) return; // Enter + click double-fire
     lastSentText = text;
     lastSentAt = now;
     // New chats only get their /c/<id> URL a moment after sending, and the real title (if any)
     // later still. Wait up to ~6 s for the id, then send; fall back to the prompt as a provisional title.
     const startedAt = Date.now();
+    const isNewChat = !conversationId(); // the tab title still belongs to the previous page
     const trySend = () => {
       const id = conversationId();
       if (!id && Date.now() - startedAt < 6000) {
         setTimeout(trySend, 700);
         return;
       }
-      const title = conversationTitle() || (text.length > 60 ? text.slice(0, 60) + "…" : text);
+      const title = (!isNewChat && conversationTitle()) || (text.length > 60 ? text.slice(0, 60) + "…" : text);
       try {
         chrome.runtime.sendMessage({
           type: "CHATGPT_PROMPT_EVENT",
@@ -61,6 +62,7 @@
             model: modelLabel(),
             conversation_id: id,
             conversation_title: title,
+            project_name: window.__ufConversation.project("ChatGPT") || null,
             prompt_content: text.slice(0, 280),
             surface: "Web (ChatGPT)",
             scope: "ChatGPT Web"
@@ -70,6 +72,8 @@
     };
     setTimeout(trySend, 700);
   }
+
+  window.__ufConversation.watch("ChatGPT", () => ({ id: conversationId(), title: conversationTitle() }));
 
   document.addEventListener(
     "keydown",

@@ -15,6 +15,17 @@
     return res.json();
   }
 
+  function planName(org) {
+    const caps = org.capabilities || [];
+    const tier = String(org.rate_limit_tier || "");
+    if (caps.includes("claude_max") || tier.includes("max")) {
+      return tier.includes("20x") ? "Max 20x" : tier.includes("5x") ? "Max 5x" : "Max";
+    }
+    if (caps.includes("claude_pro")) return "Pro";
+    if (caps.includes("raven")) return "Team";
+    return caps.includes("chat") ? "Free" : null;
+  }
+
   async function syncClaudeUsage(force = false) {
     const now = Date.now();
     if (inFlight) return;
@@ -67,6 +78,9 @@
           sd && typeof sd.utilization === "number" ? sd.utilization : null,
         seven_day_reset_at:
           sd && typeof sd.resets_at === "string" ? sd.resets_at : null,
+        plan_name: planName(targetOrg),
+        // The response names every limit; null means the plan does not have it.
+        limits_complete: "five_hour" in usage && "seven_day" in usage,
         surface: "Web (Claude)"
       };
 

@@ -1805,6 +1805,7 @@ final class AntigravityService: ObservableObject {
         let fm = FileManager.default
         let annDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/annotations", isDirectory: true)
         var map: [String: String] = [:]
+        var projects: [String: String] = [:]
 
         // 1) Read conversation_summaries.db first
         let dbURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
@@ -1814,13 +1815,19 @@ final class AntigravityService: ObservableObject {
                 defer { sqlite3_close(sdb) }
                 sqlite3_busy_timeout(sdb, 300)
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(sdb, "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_prepare_v2(sdb, "SELECT conversation_id, title, workspace_uris FROM conversation_summaries", -1, &stmt, nil) == SQLITE_OK {
                     defer { sqlite3_finalize(stmt) }
                     while sqlite3_step(stmt) == SQLITE_ROW {
                         if let cPtr = sqlite3_column_text(stmt, 0), let tPtr = sqlite3_column_text(stmt, 1) {
                             let cid = String(cString: cPtr).trimmingCharacters(in: .whitespacesAndNewlines)
                             let title = String(cString: tPtr).trimmingCharacters(in: .whitespacesAndNewlines)
                             if !cid.isEmpty && !title.isEmpty { map[cid] = title }
+                            // The project is the folder the conversation works in.
+                            if let uPtr = sqlite3_column_text(stmt, 2),
+                               let uris = try? JSONDecoder().decode([String].self, from: Data(String(cString: uPtr).utf8)),
+                               let folder = uris.first.flatMap({ URL(string: $0)?.lastPathComponent }), folder.count > 1 {
+                                projects[cid] = folder
+                            }
                         }
                     }
                 }
@@ -1839,6 +1846,9 @@ final class AntigravityService: ObservableObject {
 
         for (cid, title) in map {
             db.syncConversationTitle(conversationId: cid, title: title)
+        }
+        for (cid, project) in projects {
+            db.syncConversationProject(conversationId: cid, project: project)
         }
     }
 

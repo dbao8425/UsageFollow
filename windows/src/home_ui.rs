@@ -233,13 +233,28 @@ pub fn chatgpt_quota(state: &ChatGptState) -> ToolQuota {
     }
 }
 
-/// Providers tracked only through the browser extension report turns, not percentages.
-pub fn web_quota(turns_5h: usize, turns_7d: usize) -> ToolQuota {
-    ToolQuota::note(&if turns_7d == 0 {
-        "Chờ extension".to_string()
-    } else {
-        format!("{turns_5h} lượt/5h\n{turns_7d} lượt/tuần")
-    })
+/// Providers tracked only through the browser extension: their own numbers when they publish any, otherwise the
+/// number of turns with a rough estimate (4% per turn in 5 hours) marked "~". An estimate never warns.
+pub fn web_quota(status: &crate::web_ai::WebAiStatus, turns_5h: usize, turns_7d: usize) -> ToolQuota {
+    if let Some(percent) = status.percent {
+        let reset = status.note.clone().unwrap_or_default();
+        return ToolQuota {
+            groups: vec![QuotaGroup {
+                title: String::new(),
+                windows: vec![window(&status.window_tag(), percent, reset, false)],
+            }],
+            note: String::new(),
+        };
+    }
+    let mut lines = Vec::new();
+    if turns_5h > 0 {
+        lines.push(format!("~{}% · {turns_5h} lượt/5h", (turns_5h * 4).min(95)));
+    }
+    if turns_7d > 0 {
+        lines.push(format!("{turns_7d} lượt/tuần"));
+    }
+    lines.extend(status.note.clone());
+    ToolQuota::note(&if lines.is_empty() { "Chờ extension".to_string() } else { lines.join("\n") })
 }
 
 // ---------------------------------------------------------------------------------------------

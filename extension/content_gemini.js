@@ -85,8 +85,16 @@
       seven_day_percent: weekly ? weekly.percent : null,
       seven_day_reset_text: weekly ? weekly.resetText : "",
       auth_user_index: extractAuthUserIndex(),
+      plan_name: planName(),
       surface: detectBrowserName()
     };
+  }
+
+  // Label under the account name in the sidebar. The page text also names plans in its upgrade offers.
+  function planName() {
+    const label = document.querySelector(".mavatar-tier-label");
+    const name = label ? (label.textContent || "").replace(/\s+/g, " ").trim() : "";
+    return name && name.length <= 24 ? name : null;
   }
 
   function extractAuthUserIndex() {
@@ -101,12 +109,18 @@
   if (isUsagePath()) {
     let lastUsageSig = "";
     let attempts = 0;
+    const openedAt = Date.now();
 
     const tryScrapeAndSend = () => {
       attempts++;
       const scraped = scrapeUsagePageDom();
       if (scraped) {
+        // While the page is still filling in, a limit that is not there yet is not a missing one.
+        scraped.limits_complete =
+          (scraped.five_hour_percent !== null && scraped.seven_day_percent !== null) || Date.now() - openedAt > 6000;
         const sig = JSON.stringify([
+          scraped.limits_complete,
+          scraped.plan_name,
           scraped.five_hour_percent,
           scraped.five_hour_reset_text,
           scraped.seven_day_percent,
@@ -402,7 +416,7 @@
     if (isUsagePath()) {
       return { conversationId: null, conversationTitle: null };
     }
-    const match = location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/);
+    const match = location.pathname.match(/\/(?:app|gem\/[^/]+|notebook\/[^/]+)\/([a-zA-Z0-9_-]+)/);
     const conversationId = match ? match[1] : null;
 
     let title = "";
@@ -497,9 +511,21 @@
       is_limit_followup: false
     };
 
-    try {
-      chrome.runtime.sendMessage({ type: "GEMINI_PROMPT_EVENT", payload });
-    } catch (_) {}
+    // A new chat gets its /app/<id> address a moment after sending; without it the title can never be fixed.
+    const send = () => {
+      const open = extractConversationMeta();
+      if (!open.conversationId && Date.now() - now < 8000) {
+        setTimeout(send, 700);
+        return;
+      }
+      payload.conversation_id = open.conversationId;
+      payload.conversation_title = open.conversationTitle || prompt.slice(0, 60);
+      payload.project_name = window.__ufConversation.project("Gemini") || null;
+      try {
+        chrome.runtime.sendMessage({ type: "GEMINI_PROMPT_EVENT", payload });
+      } catch (_) {}
+    };
+    send();
 
     // Fetch real % update silently (fetch first, fallback to auto-closing background tab)
     setTimeout(() => triggerBackgroundUsageSync(false), 4500);
@@ -522,6 +548,11 @@
       }
     }, 3500);
   }
+
+  window.__ufConversation.watch("Gemini", () => {
+    const { conversationId, conversationTitle } = extractConversationMeta();
+    return { id: conversationId, title: conversationTitle };
+  });
 
   function sendHeartbeat() {
     if (isUsagePath()) return;

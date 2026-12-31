@@ -120,6 +120,7 @@ pub struct UsageEvent {
     pub device_id: String,
     pub device_name: String,
     pub synced_at: Option<String>,
+    pub project: Option<String>,
 }
 
 /// Wire format for JSONL cross-device sync (shared 1-to-1 with macOS).
@@ -145,6 +146,9 @@ pub struct SyncEventRecord {
     pub resets_at: Option<String>,
     pub device_id: String,
     pub device_name: String,
+    /// Added in v2.8.3. Older versions ignore it.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 impl UsageEvent {
@@ -174,6 +178,7 @@ impl UsageEvent {
             resets_at: self.resets_at.clone(),
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
+            project: self.project.clone(),
         }
     }
 }
@@ -339,6 +344,15 @@ impl UsageDatabase {
                 .conn
                 .execute("ALTER TABLE usage_events ADD COLUMN synced_at TEXT", []);
         }
+        if !event_cols.contains("project") {
+            let _ = self
+                .conn
+                .execute("ALTER TABLE usage_events ADD COLUMN project TEXT", []);
+        }
+        let _ = self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_projects (conversation_id TEXT PRIMARY KEY, project TEXT NOT NULL)",
+            [],
+        );
 
         let _ = self.conn.execute_batch(
             "
@@ -653,8 +667,9 @@ impl UsageDatabase {
                     event_uid, timestamp, time_display, provider, account_id, account_label,
                     model, effort, scope, conversation_id, conversation_title,
                     prompt_content, surface, old_percent, new_percent, delta_percent,
-                    remaining_percent, resets_at, device_id, device_name, synced_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)",
+                    remaining_percent, resets_at, device_id, device_name, synced_at, project
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL,
+                    (SELECT project FROM conversation_projects WHERE conversation_id = ?10))",
                 params![
                     event_uid,
                     timestamp,
@@ -686,22 +701,43 @@ impl UsageDatabase {
         ok
     }
 
-    /// Updates `conversation_title` for all existing rows sharing `conversation_id` when
-    /// a user renames a conversation or an authoritative title becomes available.
+    /// Sets the title of every event of a conversation, when it is renamed or its real title becomes known.
     pub fn sync_conversation_title(&self, conversation_id: &str, title: &str) -> usize {
-        let cid = conversation_id.trim();
-        let clean = truncate_str(title.trim(), 140);
+        self.update_conversation(conversation_id, "conversation_title", title)
+    }
+
+    /// Remembers which project a conversation belongs to, for its past and future events.
+    pub fn sync_conversation_project(&self, conversation_id: &str, project: &str) -> usize {
+        let (cid, name) = (conversation_id.trim(), truncate_str(project, 140));
+        if cid.is_empty() || name.is_empty() {
+            return 0;
+        }
+        let _ = self.conn.execute(
+            "INSERT INTO conversation_projects (conversation_id, project) VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET project = excluded.project WHERE project != excluded.project",
+            params![cid, name],
+        );
+        self.update_conversation(cid, "project", &name)
+    }
+
+    /// Changed events of this device go back to the sync queue, so the other devices get the correction.
+    /// Only this month: files of earlier months are already compressed on Drive.
+    fn update_conversation(&self, conversation_id: &str, column: &str, value: &str) -> usize {
+        let (cid, clean) = (conversation_id.trim(), truncate_str(value, 140));
         if cid.is_empty() || clean.is_empty() {
             return 0;
         }
         let changed = self
             .conn
             .execute(
-                "UPDATE usage_events
-                 SET conversation_title = ?1
-                 WHERE conversation_id = ?2
-                   AND COALESCE(conversation_title, '') != ?1",
-                params![clean, cid],
+                &format!(
+                    "UPDATE usage_events
+                     SET {column} = ?1,
+                         synced_at = CASE WHEN device_id = ?3 AND timestamp >= strftime('%Y-%m-01T00:00:00Z', 'now')
+                                          THEN NULL ELSE synced_at END
+                     WHERE conversation_id = ?2 AND COALESCE({column}, '') != ?1"
+                ),
+                params![clean, cid, self.get_device_id()],
             )
             .unwrap_or(0);
         if changed > 0 {
@@ -741,6 +777,7 @@ impl UsageDatabase {
             device_id: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
             device_name: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
             synced_at: r.get(21)?,
+            project: r.get(22)?,
         })
     }
 
@@ -786,7 +823,7 @@ impl UsageDatabase {
             "SELECT id, event_uid, timestamp, time_display, provider, account_id, account_label,
                     model, effort, scope, conversation_id, conversation_title,
                     prompt_content, surface, old_percent, new_percent, delta_percent,
-                    remaining_percent, resets_at, device_id, device_name, synced_at
+                    remaining_percent, resets_at, device_id, device_name, synced_at, project
              FROM usage_events
              {where_sql}
              ORDER BY timestamp DESC, id DESC
@@ -814,7 +851,7 @@ impl UsageDatabase {
             "SELECT id, event_uid, timestamp, time_display, provider, account_id, account_label,
                     model, effort, scope, conversation_id, conversation_title,
                     prompt_content, surface, old_percent, new_percent, delta_percent,
-                    remaining_percent, resets_at, device_id, device_name, synced_at
+                    remaining_percent, resets_at, device_id, device_name, synced_at, project
              FROM usage_events
              WHERE synced_at IS NULL
                AND event_uid IS NOT NULL AND event_uid != ''
@@ -846,7 +883,8 @@ impl UsageDatabase {
         }
     }
 
-    /// Inserts a remote event idempotently using UNIQUE(event_uid). Returns true if newly inserted.
+    /// Inserts a remote event. A line for an event that already exists carries a later correction: the real title,
+    /// project or prompt. Returns true if anything changed.
     pub fn insert_remote_event(&self, ev: &SyncEventRecord) -> bool {
         if ev.event_uid.trim().is_empty() {
             return false;
@@ -855,12 +893,19 @@ impl UsageDatabase {
         let changed = self
             .conn
             .execute(
-                "INSERT OR IGNORE INTO usage_events (
+                "INSERT INTO usage_events (
                     event_uid, timestamp, time_display, provider, account_id, account_label,
                     model, effort, scope, conversation_id, conversation_title,
                     prompt_content, surface, old_percent, new_percent, delta_percent,
-                    remaining_percent, resets_at, device_id, device_name, synced_at
-                 ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                    remaining_percent, resets_at, device_id, device_name, synced_at, project
+                 ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 ON CONFLICT(event_uid) DO UPDATE SET
+                    conversation_title = COALESCE(excluded.conversation_title, conversation_title),
+                    prompt_content = COALESCE(excluded.prompt_content, prompt_content),
+                    project = COALESCE(excluded.project, project)
+                 WHERE COALESCE(excluded.conversation_title, conversation_title, '') != COALESCE(conversation_title, '')
+                    OR COALESCE(excluded.prompt_content, prompt_content, '') != COALESCE(prompt_content, '')
+                    OR COALESCE(excluded.project, project, '') != COALESCE(project, '')",
                 params![
                     ev.event_uid,
                     ev.timestamp,
@@ -882,7 +927,8 @@ impl UsageDatabase {
                     ev.resets_at,
                     ev.device_id,
                     ev.device_name,
-                    now
+                    now,
+                    ev.project
                 ],
             )
             .unwrap_or(0);

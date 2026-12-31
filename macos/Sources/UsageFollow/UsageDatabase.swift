@@ -52,6 +52,7 @@ struct UsageEvent: Identifiable, Equatable, Sendable {
     let deviceId: String
     let deviceName: String
     let syncedAt: String?
+    var project: String? = nil
 }
 
 /// Shared JSONL line schema for cross-device Google Drive sync (macOS <-> Windows).
@@ -76,6 +77,8 @@ struct SyncEventPayload: Codable, Sendable {
     let resets_at: String?
     let device_id: String
     let device_name: String
+    /// Added in v2.8.3. Older versions ignore it.
+    var project: String? = nil
 }
 
 struct NewUsageEvent: Sendable {
@@ -232,6 +235,10 @@ final class UsageDatabase: ObservableObject {
         if !eventCols.contains("synced_at") {
             sqlite3_exec(db, "ALTER TABLE usage_events ADD COLUMN synced_at TEXT", nil, nil, nil)
         }
+        if !eventCols.contains("project") {
+            sqlite3_exec(db, "ALTER TABLE usage_events ADD COLUMN project TEXT", nil, nil, nil)
+        }
+        sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS conversation_projects (conversation_id TEXT PRIMARY KEY, project TEXT NOT NULL)", nil, nil, nil)
 
         let acctCols = tableColumns("accounts")
         if !acctCols.contains("updated_at") {
@@ -554,8 +561,9 @@ final class UsageDatabase: ObservableObject {
             event_uid, timestamp, time_display, provider, account_id, account_label,
             model, effort, scope, conversation_id, conversation_title,
             prompt_content, surface, old_percent, new_percent, delta_percent,
-            remaining_percent, resets_at, device_id, device_name, synced_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)
+            remaining_percent, resets_at, device_id, device_name, synced_at, project
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL,
+                  (SELECT project FROM conversation_projects WHERE conversation_id = ?10))
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
@@ -590,33 +598,82 @@ final class UsageDatabase: ObservableObject {
         return ok
     }
 
-    /// Updates `conversation_title` for all existing rows sharing `conversationId` when
-    /// a user renames a conversation or an authoritative title becomes available.
+    /// Sets the title of every event of a conversation, when it is renamed or its real title becomes known.
     @discardableResult
     func syncConversationTitle(conversationId: String?, title: String?) -> Int {
+        updateConversation(conversationId, column: "conversation_title", value: title)
+    }
+
+    /// Remembers which project a conversation belongs to, for its past and future events.
+    @discardableResult
+    func syncConversationProject(conversationId: String?, project: String?) -> Int {
         guard let db,
               let cid = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty,
-              let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty else {
-            return 0
+              let name = project?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return 0 }
+        execute("""
+            INSERT INTO conversation_projects (conversation_id, project) VALUES (?1, ?2)
+            ON CONFLICT(conversation_id) DO UPDATE SET project = excluded.project WHERE project != excluded.project
+            """, on: db, [cid, String(name.prefix(140))])
+        return updateConversation(cid, column: "project", value: name)
+    }
+
+    /// Changed events of this device go back to the sync queue, so the other devices get the correction.
+    /// Only this month: files of earlier months are already compressed on Drive.
+    private func updateConversation(_ conversationId: String?, column: String, value: String?) -> Int {
+        guard let db,
+              let cid = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty,
+              let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return 0 }
+        let changed = execute("""
+            UPDATE usage_events
+            SET \(column) = ?1,
+                synced_at = CASE WHEN device_id = ?3 AND timestamp >= strftime('%Y-%m-01T00:00:00Z', 'now') THEN NULL ELSE synced_at END
+            WHERE conversation_id = ?2 AND COALESCE(\(column), '') != ?1
+            """, on: db, [String(value.prefix(140)), cid, localDeviceId])
+        if changed > 0 {
+            events = queryEvents(provider: nil, accountId: nil, limit: 300)
+            localEventRecorded.send()
         }
-        let cleanTitle = truncate(rawTitle, maxChars: 140)
+        return changed
+    }
+
+    /// Replaces the prompt text of one event of this device.
+    func replacePrompt(eventId: Int64, with prompt: String) {
+        guard let db else { return }
+        execute("""
+                UPDATE usage_events
+                SET prompt_content = ?1,
+                    synced_at = CASE WHEN timestamp >= strftime('%Y-%m-01T00:00:00Z', 'now') THEN NULL ELSE synced_at END
+                WHERE id = ?2 AND device_id = ?3
+                """,
+                on: db, [truncate(prompt, maxChars: 280) ?? "", String(eventId), localDeviceId])
+    }
+
+    /// Events of this device recorded from Claude Code, oldest first.
+    func claudeCodeEvents() -> [UsageEvent] {
+        guard let db else { return [] }
         let sql = """
-        UPDATE usage_events
-        SET conversation_title = ?1
-        WHERE conversation_id = ?2
-          AND COALESCE(conversation_title, '') != ?1
+        SELECT id, COALESCE(event_uid, ''), timestamp, time_display, provider, account_id, account_label,
+               model, effort, scope, conversation_id, conversation_title,
+               prompt_content, surface, old_percent, new_percent, delta_percent,
+               remaining_percent, resets_at, COALESCE(device_id, ''), COALESCE(device_name, ''), synced_at, project
+        FROM usage_events
+        WHERE provider = 'Claude' AND conversation_id IS NOT NULL AND device_id = ?1
+        ORDER BY timestamp ASC, id ASC
         """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, localDeviceId)
+        return readUsageEvents(stmt)
+    }
+
+    @discardableResult
+    private func execute(_ sql: String, on db: OpaquePointer, _ values: [String]) -> Int {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, cleanTitle)
-        bindText(stmt, 2, cid)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { return 0 }
-        let changed = Int(sqlite3_changes(db))
-        if changed > 0 {
-            events = queryEvents(provider: nil, accountId: nil, limit: 300)
-        }
-        return changed
+        for (i, value) in values.enumerated() { bindText(stmt, Int32(i + 1), value) }
+        return sqlite3_step(stmt) == SQLITE_DONE ? Int(sqlite3_changes(db)) : 0
     }
 
     func queryEvents(provider: String? = nil, accountId: String? = nil, deviceId: String? = nil, limit: Int = 200) -> [UsageEvent] {
@@ -641,7 +698,7 @@ final class UsageDatabase: ObservableObject {
         SELECT id, COALESCE(event_uid, ''), timestamp, time_display, provider, account_id, account_label,
                model, effort, scope, conversation_id, conversation_title,
                prompt_content, surface, old_percent, new_percent, delta_percent,
-               remaining_percent, resets_at, COALESCE(device_id, ''), COALESCE(device_name, ''), synced_at
+               remaining_percent, resets_at, COALESCE(device_id, ''), COALESCE(device_name, ''), synced_at, project
         FROM usage_events
         \(whereSQL)
         ORDER BY timestamp DESC, id DESC
@@ -683,7 +740,8 @@ final class UsageDatabase: ObservableObject {
                 resetsAt: colText(stmt, 18),
                 deviceId: colText(stmt, 19) ?? "",
                 deviceName: colText(stmt, 20) ?? "",
-                syncedAt: colText(stmt, 21)
+                syncedAt: colText(stmt, 21),
+                project: colText(stmt, 22)
             ))
         }
         return out
@@ -697,7 +755,7 @@ final class UsageDatabase: ObservableObject {
         SELECT id, COALESCE(event_uid, ''), timestamp, time_display, provider, account_id, account_label,
                model, effort, scope, conversation_id, conversation_title,
                prompt_content, surface, old_percent, new_percent, delta_percent,
-               remaining_percent, resets_at, COALESCE(device_id, ''), COALESCE(device_name, ''), synced_at
+               remaining_percent, resets_at, COALESCE(device_id, ''), COALESCE(device_name, ''), synced_at, project
         FROM usage_events
         WHERE synced_at IS NULL
           AND event_uid IS NOT NULL AND event_uid != ''
@@ -732,17 +790,25 @@ final class UsageDatabase: ObservableObject {
         sqlite3_exec(db, "COMMIT", nil, nil, nil)
     }
 
+    /// A line for an event that already exists carries a later correction: the real title, project or prompt.
     @discardableResult
     func insertRemoteEvent(_ ev: SyncEventPayload) -> Bool {
         guard let db, !ev.event_uid.isEmpty else { return false }
         let nowIso = ISO8601DateFormatter().string(from: Date())
         let sql = """
-        INSERT OR IGNORE INTO usage_events (
+        INSERT INTO usage_events (
             event_uid, timestamp, time_display, provider, account_id, account_label,
             model, effort, scope, conversation_id, conversation_title,
             prompt_content, surface, old_percent, new_percent, delta_percent,
-            remaining_percent, resets_at, device_id, device_name, synced_at
-        ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            remaining_percent, resets_at, device_id, device_name, synced_at, project
+        ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+        ON CONFLICT(event_uid) DO UPDATE SET
+            conversation_title = COALESCE(excluded.conversation_title, conversation_title),
+            prompt_content = COALESCE(excluded.prompt_content, prompt_content),
+            project = COALESCE(excluded.project, project)
+        WHERE COALESCE(excluded.conversation_title, conversation_title, '') != COALESCE(conversation_title, '')
+           OR COALESCE(excluded.prompt_content, prompt_content, '') != COALESCE(prompt_content, '')
+           OR COALESCE(excluded.project, project, '') != COALESCE(project, '')
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
@@ -769,6 +835,7 @@ final class UsageDatabase: ObservableObject {
         bindText(stmt, 19, ev.device_id)
         bindText(stmt, 20, ev.device_name)
         bindText(stmt, 21, nowIso)
+        bindText(stmt, 22, ev.project)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         return sqlite3_changes(db) > 0

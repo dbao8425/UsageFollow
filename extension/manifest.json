@@ -37,6 +37,7 @@
       ],
       "js": [
         "usage_math.js",
+        "conversation_meta.js",
         "content_gemini.js"
       ],
       "run_at": "document_idle",
@@ -57,6 +58,7 @@
         "https://chat.openai.com/*"
       ],
       "js": [
+        "conversation_meta.js",
         "content_chatgpt.js"
       ],
       "run_at": "document_idle"
@@ -66,6 +68,7 @@
         "https://aistudio.google.com/*"
       ],
       "js": [
+        "conversation_meta.js",
         "content_aistudio.js"
       ],
       "run_at": "document_idle"
@@ -81,6 +84,7 @@
         "https://chat.qwen.ai/*"
       ],
       "js": [
+        "conversation_meta.js",
         "content_web_ai.js"
       ],
       "run_at": "document_idle"

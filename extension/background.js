@@ -1,6 +1,7 @@
 importScripts("usage_math.js");
 
 const INGEST_URL = "http://127.0.0.1:47821/api/ingest";
+const CONVERSATION_URL = "http://127.0.0.1:47821/api/conversation";
 const HEALTH_URL = "http://127.0.0.1:47821/api/health";
 const HEARTBEAT_ALARM = "uf_gemini_sync_heartbeat";
 const REAL_USAGE_SYNC_INTERVAL_MS = 5 * 60_000;
@@ -528,6 +529,20 @@ async function postIngest(payload, isPromptEvent) {
   }
 }
 
+// Apps older than 2.8.3 answer 404, which counts as handled.
+async function postConversation(payload) {
+  try {
+    const res = await fetch(CONVERSATION_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    return { ok: res.ok || res.status === 404 };
+  } catch (_) {
+    return { ok: false };
+  }
+}
+
 async function handleRealUsageEvent(rawPayload) {
   const now = Date.now();
   const storage = await chrome.storage.local.get([
@@ -553,17 +568,19 @@ async function handleRealUsageEvent(rawPayload) {
   const entry = UFUsageMath.pruneAccountEntry(accountUsage[accountKey], now);
   if (email) entry.email = email;
 
+  // The page lists every limit of the plan: one that is missing no longer exists.
+  const complete = rawPayload.limits_complete === true;
   const p5 =
     typeof rawPayload.five_hour_percent === "number" && Number.isFinite(rawPayload.five_hour_percent)
       ? Math.min(100, Math.max(0, rawPayload.five_hour_percent))
-      : entry.realUsage && typeof entry.realUsage.five_hour_percent === "number"
+      : !complete && entry.realUsage && typeof entry.realUsage.five_hour_percent === "number"
         ? entry.realUsage.five_hour_percent
         : null;
 
   const p7 =
     typeof rawPayload.seven_day_percent === "number" && Number.isFinite(rawPayload.seven_day_percent)
       ? Math.min(100, Math.max(0, rawPayload.seven_day_percent))
-      : entry.realUsage && typeof entry.realUsage.seven_day_percent === "number"
+      : !complete && entry.realUsage && typeof entry.realUsage.seven_day_percent === "number"
         ? entry.realUsage.seven_day_percent
         : null;
 
@@ -610,6 +627,11 @@ async function handleRealUsageEvent(rawPayload) {
     conversation_title: null,
     prompt_content: null
   });
+  // Stats fall back to turn counts; here only what the page showed may count as a limit.
+  if (!stats.is_limit_active) ingestPayload.five_hour_percent = p5;
+  ingestPayload.seven_day_percent = p7;
+  ingestPayload.limits_complete = complete;
+  ingestPayload.plan_name = rawPayload.plan_name || null;
   const res = await postIngest(ingestPayload, false);
   return { ...res, stats, accountKey };
 }
@@ -670,6 +692,7 @@ async function handlePromptEvent(rawPayload) {
   });
 
   const ingestPayload = buildIngestPayload(meta, stats);
+  ingestPayload.project_name = rawPayload.project_name || null;
   const res = await postIngest(ingestPayload, true);
   return { ...res, stats, accountKey };
 }
@@ -891,6 +914,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     enqueue(() => postIngest(payload, hasPrompt))
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === "UF_CONVERSATION") {
+    postConversation(msg.payload || {}).then(sendResponse);
     return true;
   }
 

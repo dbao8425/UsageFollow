@@ -1627,7 +1627,8 @@ struct ControlCenterRootView: View {
         case .chatgpt:
             candidates = [("5h", m.inner, false), (chatgptService.longWindowShortTag, m.outer, true)]
         case .perplexity, .grok, .poe, .deepseek, .qwen:
-            candidates = [("5h", webAiService.status(for: id.displayName).lastPercent, false)]
+            let st = webAiService.status(for: id.displayName)
+            candidates = [(st.windowTag, st.lastPercent, false)]
         default:
             candidates = [("5h", m.inner, false), ("1w", m.outer, true)]
         }
@@ -1651,8 +1652,9 @@ struct ControlCenterRootView: View {
             let p7 = claudeService.accounts.filter(\.enabled).compactMap { $0.usage?.seven_day?.percent }.max()
             let sub: String = {
                 if let p5, let p7 { return "5h \(Int(p5.rounded()))% · 1w \(Int(p7.rounded()))%" }
-                if let p5 { return "5h \(fmt2(p5))%" }
-                return "Chưa đăng nhập"
+                if let p5 { return "5h \(Int(p5.rounded()))%" }
+                if let p7 { return "1w \(Int(p7.rounded()))%" }
+                return claudeService.hasAnyAccount ? "Đang đồng bộ" : "Chưa đăng nhập"
             }()
             return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
 
@@ -1674,8 +1676,9 @@ struct ControlCenterRootView: View {
             let p7 = geminiService.accounts.filter(\.enabled).compactMap(\.sevenDayPercent).max()
             let sub: String = {
                 if let p5, let p7 { return "5h \(Int(p5.rounded()))% · 1w \(Int(p7.rounded()))%" }
-                if let p5 { return "5h \(fmt2(p5))%" }
-                return "Google One"
+                if let p5 { return "5h \(Int(p5.rounded()))%" }
+                if let p7 { return "1w \(Int(p7.rounded()))%" }
+                return "Chờ extension"
             }()
             return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
 
@@ -1693,7 +1696,8 @@ struct ControlCenterRootView: View {
             let p7 = chatgptService.longWindow?.usedPercent
             let sub: String = {
                 if let p5, let p7 { return "5h \(Int(p5.rounded()))% · \(chatgptService.longWindowShortTag) \(Int(p7.rounded()))%" }
-                if let p5 { return "5h \(fmt2(p5))%" }
+                if let p5 { return "5h \(Int(p5.rounded()))%" }
+                if let p7 { return "\(chatgptService.longWindowShortTag) \(Int(p7.rounded()))%" }
                 return chatgptService.signedIn ? "Đang đồng bộ" : "Chưa đăng nhập"
             }()
             return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
@@ -1701,14 +1705,16 @@ struct ControlCenterRootView: View {
         case .perplexity, .grok, .poe, .deepseek, .qwen:
             let name = id.displayName
             let st = webAiService.status(for: name)
-            let p5: Double? = st.lastPercent ?? (st.turns5h > 0 ? min(95, Double(st.turns5h) * 4.0) : nil)
-            let p7: Double? = st.turns7d > 0 ? min(100, Double(st.turns7d) * 1.5) : nil
+            // An estimate stays below the 80% where the ring turns orange.
+            let p5 = st.lastPercent ?? st.estimated5h.map { min($0, 79) }
+            let p7 = st.estimated7d.map { min($0, 79) }
             let sub: String = {
+                if let percent = st.lastPercent { return "\(st.windowTag) \(Int(percent.rounded()))%" }
                 if let note = st.statusNote, !note.isEmpty { return note }
-                if st.turns5h > 0 { return "\(st.turns5h) lượt/5h · \(st.turns7d)/1w" }
-                return st.turns7d > 0 ? "\(st.turns7d) lượt/1w" : "Extension Web"
+                if let est = st.estimated5h { return "~\(Int(est.rounded()))% · \(st.turns5h) lượt/5h" }
+                return st.turns7d > 0 ? "\(st.turns7d) lượt/tuần" : "Extension Web"
             }()
-            return (p5, p7, sub, st.limitHit || (p5 ?? 0) >= 80)
+            return (p5, p7, sub, st.limitHit || (st.lastPercent ?? 0) >= 80)
 
         default:
             return (nil, nil, "", false)
@@ -1994,7 +2000,7 @@ struct ControlCenterRootView: View {
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 2)
-                        Text(ev.deltaPercent != 0 ? Self.shortPercent(ev.deltaPercent, signed: true) : Self.shortPercent(ev.newPercent, signed: false))
+                        Text(ev.deltaPercent != 0 ? Self.shortPercent(ev.deltaPercent, signed: true) : ev.newPercent > 0 ? Self.shortPercent(ev.newPercent, signed: false) : "")
                             .font(.system(size: 9.5, weight: .bold))
                             .monospacedDigit()
                             .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
@@ -2180,6 +2186,16 @@ struct ControlCenterRootView: View {
 
     // MARK: - Apple HIG Quota Components (Visual Hierarchy + Gestalt Grouping + Clean Signal)
 
+    /// "Project · where · when"
+    private static func eventFootnote(_ ev: UsageEvent) -> String {
+        [ev.project ?? "", ev.surface, ev.timeDisplay].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private static func withPlan(_ name: String, _ plan: String?) -> String {
+        guard let plan, !plan.isEmpty else { return name }
+        return "\(name) · \(plan)"
+    }
+
     private static func localizedWindowLabel(_ raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "5h limit" || lower == "5h" || lower.contains("5-hour") || lower.contains("5 hour") {
@@ -2187,6 +2203,11 @@ struct ControlCenterRootView: View {
         }
         if lower == "weekly limit" || lower == "weekly" || lower == "7d" || lower.contains("7-day") || lower.contains("7 day") {
             return "Hạn mức 1 tuần"
+        }
+        let parts = lower.split(separator: " ")
+        if parts.count == 2, parts[1] == "limit", let unit = parts[0].last, let count = Int(parts[0].dropLast()) {
+            if unit == "d" { return "Hạn mức \(count) ngày" }
+            if unit == "h" { return "Hạn mức \(count) giờ" }
         }
         return raw
     }
@@ -2231,12 +2252,14 @@ struct ControlCenterRootView: View {
         title: String,
         percent: Double,
         isLongWindow: Bool,
-        subtitle: String
+        subtitle: String,
+        isEstimate: Bool = false
     ) -> some View {
         let clamped = min(max(percent, 0), 100)
+        let tone = isEstimate ? min(clamped, 79) : clamped // an estimate never warns
         // Same tones and thresholds as the tiles.
         let ring = DualQuotaRing(kind: id.providerKind ?? .claude, innerPercent: nil, outerPercent: nil)
-        let color = isLongWindow ? ring.colorForOuter(clamped) : ring.colorForInner(clamped)
+        let color = isLongWindow ? ring.colorForOuter(tone) : ring.colorForInner(tone)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title)
@@ -2244,10 +2267,10 @@ struct ControlCenterRootView: View {
                     .foregroundStyle(.primary.opacity(0.88))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(Self.compactPercentText(clamped))
+                Text(isEstimate ? "~\(Int(clamped.rounded()))%" : Self.compactPercentText(clamped))
                     .font(.system(size: 12.5, weight: .bold))
                     .monospacedDigit()
-                    .foregroundStyle(clamped >= 80 ? Color.orange : clamped > 0 ? Color.primary : Color.secondary)
+                    .foregroundStyle(tone >= 80 ? Color.orange : clamped > 0 ? Color.primary : Color.secondary)
             }
 
             GeometryReader { geo in
@@ -2292,7 +2315,7 @@ struct ControlCenterRootView: View {
             }
             if let acct = claudeService.accounts.first(where: { $0.id == selectedClaudeAccountId }) ?? claudeService.accounts.first {
                 if let u = acct.usage {
-                    quotaGroupCard(title: acct.label) {
+                    quotaGroupCard(title: Self.withPlan(acct.label, acct.plan)) {
                         if let fh = u.five_hour {
                             cleanQuotaRow(
                                 id,
@@ -2380,21 +2403,30 @@ struct ControlCenterRootView: View {
                 }
             }
             if let acct = geminiService.accounts.first(where: { $0.id == selectedGeminiAccountId }) ?? geminiService.accounts.first {
-                quotaGroupCard(title: acct.label) {
-                    cleanQuotaRow(
-                        id,
-                        title: "Phiên 5 giờ",
-                        percent: acct.fiveHourPercent ?? 0,
-                        isLongWindow: false,
-                        subtitle: acct.fiveHourResetText.isEmpty ? "Google One / Web" : acct.fiveHourResetText
-                    )
-                    cleanQuotaRow(
-                        id,
-                        title: "Hạn mức 1 tuần",
-                        percent: acct.sevenDayPercent ?? 0,
-                        isLongWindow: true,
-                        subtitle: acct.sevenDayResetText.isEmpty ? "Google One / Web" : acct.sevenDayResetText
-                    )
+                quotaGroupCard(title: Self.withPlan(acct.label, acct.plan)) {
+                    if let percent = acct.fiveHourPercent {
+                        cleanQuotaRow(
+                            id,
+                            title: "Phiên 5 giờ",
+                            percent: percent,
+                            isLongWindow: false,
+                            subtitle: acct.fiveHourResetText
+                        )
+                    }
+                    if let percent = acct.sevenDayPercent {
+                        cleanQuotaRow(
+                            id,
+                            title: "Hạn mức 1 tuần",
+                            percent: percent,
+                            isLongWindow: true,
+                            subtitle: acct.sevenDayResetText
+                        )
+                    }
+                    if acct.fiveHourPercent == nil && acct.sevenDayPercent == nil {
+                        Text("Mở gemini.google.com để extension đọc hạn mức.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 quotaGroupCard {
@@ -2479,7 +2511,7 @@ struct ControlCenterRootView: View {
 
         case .chatgpt:
             if chatgptService.signedIn && !chatgptService.windows.isEmpty {
-                quotaGroupCard(title: chatgptService.email ?? "ChatGPT") {
+                quotaGroupCard(title: Self.withPlan(chatgptService.email ?? "ChatGPT", chatgptService.plan?.capitalized)) {
                     ForEach(chatgptService.windows) { w in
                         cleanQuotaRow(
                             id,
@@ -2500,23 +2532,27 @@ struct ControlCenterRootView: View {
 
         case .perplexity, .grok, .poe, .deepseek, .qwen:
             let st = webAiService.status(for: id.displayName)
-            let p5 = st.lastPercent ?? min(95.0, Double(st.turns5h) * 4.0)
-            let p7 = min(100.0, Double(st.turns7d) * 1.5)
-            quotaGroupCard(title: "\(id.displayName) Web") {
-                cleanQuotaRow(
-                    id,
-                    title: "Phiên 5 giờ (\(st.turns5h) lượt)",
-                    percent: p5,
-                    isLongWindow: false,
-                    subtitle: st.statusNote ?? "Tự bắt từ Extension trên web"
-                )
-                cleanQuotaRow(
-                    id,
-                    title: "Hạn mức 1 tuần (\(st.turns7d) lượt)",
-                    percent: p7,
-                    isLongWindow: true,
-                    subtitle: st.lastModel.map { "Model gần nhất: \($0)" } ?? "Web (\(id.displayName))"
-                )
+            quotaGroupCard(title: Self.withPlan("\(id.displayName) Web", st.plan)) {
+                if let percent = st.lastPercent {
+                    cleanQuotaRow(id, title: st.windowTitle, percent: percent, isLongWindow: false, subtitle: st.statusNote ?? "")
+                } else {
+                    cleanQuotaRow(
+                        id,
+                        title: "5 giờ qua: \(st.turns5h) lượt",
+                        percent: st.estimated5h ?? 0,
+                        isLongWindow: false,
+                        subtitle: st.statusNote ?? "",
+                        isEstimate: true
+                    )
+                    cleanQuotaRow(
+                        id,
+                        title: "7 ngày qua: \(st.turns7d) lượt",
+                        percent: st.estimated7d ?? 0,
+                        isLongWindow: true,
+                        subtitle: "Ước tính theo số lượt, không phải hạn mức thật",
+                        isEstimate: true
+                    )
+                }
             }
 
         default:
@@ -2576,7 +2612,7 @@ struct ControlCenterRootView: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
-                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : Self.compactPercentText(ev.newPercent))
+                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : ev.newPercent > 0 ? Self.compactPercentText(ev.newPercent) : "")
                                 .font(.system(size: 11, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
@@ -2587,7 +2623,7 @@ struct ControlCenterRootView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
-                        Text("\(ev.surface) · \(ev.timeDisplay)")
+                        Text(Self.eventFootnote(ev))
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -2845,7 +2881,7 @@ struct ControlCenterRootView: View {
                                         .font(.caption.weight(.semibold))
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : "\(fmt2(ev.newPercent))%")
+                                    Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : ev.newPercent > 0 ? "\(fmt2(ev.newPercent))%" : "")
                                         .font(.caption2.monospacedDigit().weight(.semibold))
                                         .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
                                 }
@@ -2858,7 +2894,7 @@ struct ControlCenterRootView: View {
                                 HStack(spacing: 6) {
                                     Text("\(ev.model) · \(ev.effort)")
                                     Spacer()
-                                    Text("\(ev.surface) · \(ev.timeDisplay)")
+                                    Text(Self.eventFootnote(ev))
                                 }
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(.tertiary)

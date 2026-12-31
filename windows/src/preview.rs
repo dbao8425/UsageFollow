@@ -132,6 +132,7 @@ pub fn fill_accounts(
         seven_day_reset_text: String::new(),
         last_model: Some("3 Pro".to_string()),
         last_effort: Some("High".to_string()),
+        plan: Some("Plus".to_string()),
         limit_warning: None,
     }];
     chatgpt.signed_in = true;
