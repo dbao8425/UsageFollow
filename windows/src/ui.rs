@@ -1533,7 +1533,10 @@ impl Component for MainWindow {
                 self.services.sync.set_retention(policy);
                 self.settings_notice = Some((
                     false,
-                    format!("Đã đặt thời gian lưu trữ: {}.", policy.as_str()),
+                    format!(
+                        "Giữ lịch sử trên máy: {}.",
+                        RETENTION_CHOICES.iter().find(|(p, _)| *p == policy).map_or("", |(_, label)| label)
+                    ),
                 ));
                 self.reload_snapshot();
             }
