@@ -4,13 +4,17 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
-## [2.8.3] - Chưa phát hành
+## [2.8.3] - 2026-12-31
 
 ### Added
 - **Logo mới** cho ứng dụng macOS và Windows. Windows tự thay icon cũ ở khay hệ thống khi mở bản mới.
 - **Cài đặt macOS**: công tắc `Đồng bộ nội dung prompt` và lựa chọn `Giữ lịch sử trên máy` (90 ngày / 1 năm / Tất cả). App hỏi lại trước khi xoá các lượt cũ.
+- **Tên project** trong lịch sử (macOS & Windows): Claude, ChatGPT, Gemini (sổ ghi chú), Perplexity, Grok, Qwen; với Claude Code (macOS) và Antigravity là thư mục làm việc.
+- **Hạn mức thật của Grok và Poe**, số lượt còn lại của Perplexity, đọc từ chính trang web qua extension.
+- **Tên gói đăng ký** của Claude, ChatGPT và Gemini.
 
 ### Changed
+- AI không công bố hạn mức (DeepSeek, Qwen) hiện mức ước tính dạng `~12%` kèm số lượt, không còn cảnh báo màu cam theo số ước tính và không ghi số ước tính vào lịch sử.
 - **Tài khoản và kết nối (Windows)** sắp xếp lại: mỗi tài khoản một thẻ có công tắc theo dõi và nút xoá, không lặp lại hạn mức đã có ở đầu trang, phần ít dùng nằm trong khung thu gọn.
 - **Bảng chi tiết (macOS)** dùng cùng màu và ngưỡng cảnh báo `80%` / `95%` với các thẻ.
 
@@ -18,6 +22,11 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 - **Khung thu gọn trên Windows** mở ra rồi tự đóng lại ngay.
 - **Thứ tự lịch sử giữa hai máy (macOS & Windows)**: lượt ghi trên Windows bị xếp lệch theo múi giờ (7 giờ ở Việt Nam) và số lượt 5 giờ / 7 ngày có thể đếm sai. Các lượt cũ được sửa một lần khi mở app.
 - Trang chính trên Windows còn hàng trống nếu đóng app khi đang chỉnh sửa thẻ.
+- **Gói chỉ có một hạn mức** (ví dụ chỉ có tuần hoặc chỉ có ngày) không còn hiện "Chưa đăng nhập" hay dòng "Phiên 5 giờ 0%"; hạn mức mà gói không còn thì được bỏ đi.
+- **Tên cuộc trò chuyện mới trên web** được thay bằng tên thật thay vì giữ nguyên câu prompt; đổi tên hoặc chuyển project sau đó cũng được cập nhật và đồng bộ sang máy khác.
+- **Prompt của Claude Code (macOS)** không còn bị thay bằng dòng kỹ thuật như `[Image: ...]`; các lượt cũ được khôi phục từ log còn trên máy.
+- Tin nhắn Claude chỉ có file hiện `[Gửi file: tên file]` thay vì để trống.
+- Một prompt trên Perplexity bị ghi thành hai lượt.
 
 ---
 
