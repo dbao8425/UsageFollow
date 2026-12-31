@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Borderless Transparent NSPanel (macOS 26 Control Center Style)
 
@@ -17,8 +16,11 @@ final class ControlCenterPanelController: NSObject {
     private var localKeyMonitor: Any?
     var onVisibilityChanged: ((Bool) -> Void)?
 
-    static let panelWidth: CGFloat = 404
-    static let panelHeight: CGFloat = 680
+    static let contentWidth: CGFloat = 404
+    /// Transparent space on each side for the backdrop blur to fade out in.
+    static let sideMargin: CGFloat = 64
+    static let panelWidth: CGFloat = contentWidth + sideMargin * 2
+    static let panelHeight: CGFloat = 820
 
     var isShown: Bool {
         panel?.isVisible ?? false
@@ -30,6 +32,7 @@ final class ControlCenterPanelController: NSObject {
             hc.rootView = wrapped
         } else {
             let hc = NSHostingController(rootView: wrapped)
+            hc.sizingOptions = [] // the panel sets the size; short screens get a shorter panel
             hc.view.wantsLayer = true
             hc.view.layer?.backgroundColor = NSColor.clear.cgColor
             self.hostingController = hc
@@ -69,9 +72,9 @@ final class ControlCenterPanelController: NSObject {
             let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
             let panelW = Self.panelWidth
-            let panelH = Self.panelHeight
+            let panelH = min(Self.panelHeight, vis.height + 16)
             var x = btnRectOnScreen.midX - panelW / 2
-            x = max(vis.minX - 24, min(x, vis.maxX - panelW + 24))
+            x = max(vis.minX - 24 - Self.sideMargin, min(x, vis.maxX - panelW + 24 + Self.sideMargin))
             let y = max(vis.minY + 4, btnRectOnScreen.minY - panelH + 20)
             panel.setFrame(NSRect(x: x, y: y, width: panelW, height: panelH), display: true)
         }
@@ -201,7 +204,7 @@ enum ControlCenterTileId: String, Codable, CaseIterable, Identifiable {
     }
 
     var supportsResize: Bool {
-        providerKind != nil
+        providerKind != nil || self == .activity7d
     }
 }
 
@@ -209,19 +212,32 @@ enum ControlCenterTileStyle: String, Codable {
     case circle // 1x1 circle
     case pill   // 2x1 capsule
     case square // 2x2 rounded square
+    case triple // 3x1 capsule
+    case wide   // 4x1 full-row capsule
+
+    /// Number of grid columns the tile occupies.
+    var columns: Int {
+        switch self {
+        case .circle: return 1
+        case .pill, .square: return 2
+        case .triple: return 3
+        case .wide: return 4
+        }
+    }
 }
 
 struct ControlCenterTileItem: Codable, Identifiable, Equatable {
     let id: ControlCenterTileId
     var visible: Bool
     var style: ControlCenterTileStyle
+    var pos: GridPos? = nil
 }
 
 @MainActor
 final class ControlCenterStore: ObservableObject {
     private static let storageKey = "uf_control_center_tiles_v2"
 
-    @Published var items: [ControlCenterTileItem] = ControlCenterStore.defaultItems {
+    @Published var items: [ControlCenterTileItem] = TileGrid.seeded(ControlCenterStore.defaultItems) {
         didSet { save() }
     }
 
@@ -248,7 +264,14 @@ final class ControlCenterStore: ObservableObject {
             for def in Self.defaultItems where !merged.contains(where: { $0.id == def.id }) {
                 merged.append(def)
             }
-            self.items = merged
+            if merged.contains(where: { $0.pos != nil }) {
+                for idx in merged.indices where merged[idx].visible && merged[idx].pos == nil {
+                    merged[idx].pos = Self.freeSpot(for: merged[idx], in: merged)
+                }
+                self.items = merged
+            } else {
+                self.items = TileGrid.seeded(merged) // saved before v2.8.2: no positions yet
+            }
         }
     }
 
@@ -256,35 +279,52 @@ final class ControlCenterStore: ObservableObject {
         items.first(where: { $0.id == id }) ?? ControlCenterTileItem(id: id, visible: true, style: .pill)
     }
 
-    func setVisible(_ id: ControlCenterTileId, _ visible: Bool) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].visible = visible
+    private static func freeSpot(for item: ControlCenterTileItem, in items: [ControlCenterTileItem]) -> GridPos {
+        TileGrid.firstFree(TileGrid.span(item), occupied: TileGrid.occupied(items, TileGrid.layout(of: items)))
     }
 
-    func setStyle(_ id: ControlCenterTileId, _ style: ControlCenterTileStyle) {
-        guard let idx = items.firstIndex(where: { $0.id == id }), id.supportsResize else { return }
-        items[idx].style = style
+    func hide(_ id: ControlCenterTileId) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].visible = false
+        items[idx].pos = nil
+    }
+
+    func show(_ id: ControlCenterTileId) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        var item = items[idx]
+        item.pos = Self.freeSpot(for: item, in: items)
+        item.visible = true
+        items[idx] = item
+    }
+
+    /// The items as they would be with `id` restyled and/or moved. Nothing is saved.
+    func preview(_ id: ControlCenterTileId, style: ControlCenterTileStyle? = nil, at target: GridPos? = nil) -> [ControlCenterTileItem] {
+        var draft = items
+        guard let idx = draft.firstIndex(where: { $0.id == id }), let current = draft[idx].pos else { return draft }
+        if let style { draft[idx].style = style }
+        return TileGrid.applying(TileGrid.placing(id, at: target ?? current, items: draft), to: draft)
     }
 
     func cycleStyle(_ id: ControlCenterTileId) {
-        guard let idx = items.firstIndex(where: { $0.id == id }), id.supportsResize else { return }
-        switch items[idx].style {
-        case .circle: items[idx].style = .pill
-        case .pill: items[idx].style = .square
-        case .square: items[idx].style = .circle
+        guard id.supportsResize else { return }
+        let next: ControlCenterTileStyle
+        switch item(for: id).style {
+        case .square where id == .activity7d: next = .wide
+        case .circle: next = .pill
+        case .pill: next = .triple
+        case .triple: next = .wide
+        case .wide: next = .square
+        case .square: next = .circle
         }
+        items = preview(id, style: next)
     }
 
-    func moveItem(from sourceId: ControlCenterTileId, to targetId: ControlCenterTileId) {
-        guard sourceId != targetId,
-              let fromIdx = items.firstIndex(where: { $0.id == sourceId }),
-              let toIdx = items.firstIndex(where: { $0.id == targetId }) else { return }
-        let moved = items.remove(at: fromIdx)
-        items.insert(moved, at: toIdx)
+    func finishEditing() {
+        items = TileGrid.collapsingEmptyRows(items)
     }
 
     func resetDefaults() {
-        items = Self.defaultItems
+        items = TileGrid.seeded(Self.defaultItems)
     }
 
     private func save() {
@@ -328,14 +368,14 @@ struct DualQuotaRing: View {
         }
     }
 
-    private func colorForInner(_ pct: Double?) -> Color {
+    func colorForInner(_ pct: Double?) -> Color {
         guard let p = pct else { return Color.primary.opacity(0.14) }
         if p >= 95 { return Color(red: 1.0, green: 0.45, blue: 0.45) } // lighter red
         if p >= 80 { return Color(red: 1.0, green: 0.74, blue: 0.34) } // lighter amber
         return paletteColors().inner
     }
 
-    private func colorForOuter(_ pct: Double?) -> Color {
+    func colorForOuter(_ pct: Double?) -> Color {
         guard let p = pct else { return Color.primary.opacity(0.16) }
         if p >= 95 { return Color(red: 0.86, green: 0.12, blue: 0.16) } // deep red
         if p >= 80 { return Color(red: 0.90, green: 0.42, blue: 0.06) } // deep orange
@@ -386,6 +426,126 @@ struct DualQuotaRing: View {
     }
 }
 
+// MARK: - Long Tile Content (3x1 / 4x1)
+
+struct TileQuota: Equatable {
+    let label: String
+    let percent: Double
+    let isLongWindow: Bool // weekly / monthly: deeper tone, like the outer ring
+}
+
+struct TileQuotaGroup: Equatable {
+    let title: String
+    let shortTitle: String
+    let fiveHour: Double?
+    let weekly: Double?
+}
+
+/// Providers with a single quota group: straight bars.
+struct QuotaBarsTileContent: View {
+    let kind: ProviderKind
+    let name: String
+    let quotas: [TileQuota]
+    let note: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ProviderLogo(kind: kind, size: 24)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .layoutPriority(1)
+                    if !quotas.isEmpty {
+                        Spacer(minLength: 0)
+                        noteText
+                    }
+                }
+                if quotas.isEmpty { noteText }
+                ForEach(quotas, id: \.label) { quotaRow($0) }
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 20)
+    }
+
+    private var noteText: some View {
+        Text(note)
+            .font(.system(size: 10.5, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+    }
+
+    private func quotaRow(_ quota: TileQuota) -> some View {
+        let clamped = min(max(quota.percent, 0), 100)
+        // Same tones as the rings, so a tile keeps its colors when it is resized.
+        let ring = DualQuotaRing(kind: kind, innerPercent: nil, outerPercent: nil)
+        let color = quota.isLongWindow ? ring.colorForOuter(clamped) : ring.colorForInner(clamped)
+        return HStack(spacing: 5) {
+            Text(quota.label)
+                .foregroundStyle(.secondary)
+                .frame(width: 25, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.14))
+                    if clamped > 0 {
+                        Capsule()
+                            .fill(color)
+                            .frame(width: max(4, geo.size.width * CGFloat(clamped / 100)))
+                    }
+                }
+            }
+            .frame(height: 4)
+            Text("\(Int(clamped.rounded()))%")
+                .fontWeight(.semibold)
+                .foregroundStyle(clamped >= 80 ? Color.orange : Color.primary)
+                .frame(width: 34, alignment: .trailing)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .monospacedDigit()
+        .frame(height: 13)
+    }
+}
+
+/// Providers with several quota groups: one dual ring per group.
+struct QuotaRingsTileContent: View {
+    let kind: ProviderKind
+    let groups: [TileQuotaGroup]
+    let compact: Bool
+
+    var body: some View {
+        HStack(spacing: compact ? 4 : 10) {
+            ForEach(groups, id: \.title) { group in
+                HStack(spacing: compact ? 6 : 8) {
+                    DualQuotaRing(kind: kind, innerPercent: group.fiveHour, outerPercent: group.weekly, size: compact ? 38 : 44)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(compact ? group.shortTitle : group.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        percentText("5h", group.fiveHour)
+                        percentText("1w", group.weekly)
+                    }
+                    .lineLimit(1)
+                    .fixedSize()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+    }
+
+    private func percentText(_ label: String, _ percent: Double?) -> some View {
+        Text(percent.map { "\(label) \(Int($0.rounded()))%" } ?? "\(label) –")
+            .font(.system(size: 10.5, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle((percent ?? 0) >= 80 ? Color.orange : ControlCenterInk.secondary)
+    }
+}
+
 private extension View {
     @ViewBuilder
     func applyIf<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
@@ -397,40 +557,19 @@ private extension View {
     }
 }
 
-// MARK: - Edit Mode Drag & Drop Reorder Delegate
-
-private struct ControlCenterTileDropDelegate: DropDelegate {
-    let targetId: ControlCenterTileId
-    @Binding var draggingId: ControlCenterTileId?
-    let store: ControlCenterStore
-
-    func dropEntered(info: DropInfo) {
-        guard let dragged = draggingId, dragged != targetId else { return }
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-            store.moveItem(from: dragged, to: targetId)
-        }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggingId = nil
-        return true
-    }
-}
-
 // MARK: - Edit Mode Resize Corner Arc Handle (matches macOS 26 Control Center)
 
+/// Arc that follows the tile's own bottom-right corner, just inside the edge.
 private struct ResizeCornerArc: Shape {
+    let cornerRadius: CGFloat
+
     func path(in rect: CGRect) -> Path {
         var p = Path()
         p.addArc(
-            center: CGPoint(x: rect.minX, y: rect.minY),
-            radius: min(rect.width, rect.height),
-            startAngle: .degrees(12),
-            endAngle: .degrees(78),
+            center: CGPoint(x: rect.maxX - cornerRadius, y: rect.maxY - cornerRadius),
+            radius: cornerRadius - 5,
+            startAngle: .degrees(20),
+            endAngle: .degrees(70),
             clockwise: false
         )
         return p
@@ -458,17 +597,157 @@ private struct BehindWindowBlurView: NSViewRepresentable {
     }
 }
 
+// MARK: - Control Center Ink
+
+/// Control Center draws white content on gray glass in both light and dark mode. The dark scheme makes the system glass
+/// that gray; the lighter secondary levels keep small text readable on it.
+private struct ControlCenterInk: ViewModifier {
+    static let secondary = Color.white.opacity(0.82)
+    /// Slightly darker group background inside panels: small white text needs it, the panel glass itself stays light.
+    static let card = Color.black.opacity(0.11)
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(Color.white, Self.secondary, Color.white.opacity(0.66))
+            .environment(\.colorScheme, .dark)
+    }
+}
+
+// MARK: - Shared Backdrop Blur
+
+/// Blur behind the whole tile cluster, fading out towards its edges, so what lies between the tiles is soft too.
+private struct BackdropBlurView: NSViewRepresentable {
+    func makeNSView(context: Context) -> SoftBackdropView { SoftBackdropView() }
+    func updateNSView(_ nsView: SoftBackdropView, context: Context) {}
+}
+
+private final class SoftBackdropView: NSVisualEffectView {
+    /// Strongest blur, in the middle. Control Center keeps the screen behind it readable.
+    private static let blurRadius: CGFloat = 2.2
+    /// Distance over which the blur grows from nothing, so there is no visible border.
+    private static let fade: CGFloat = 120
+    private static let topFade: CGFloat = 44 // the menu bar is right above
+
+    private var shapedSize: CGSize = .zero
+    private var blurMask: CGImage?
+
+    init() {
+        super.init(frame: .zero)
+        blendingMode = .behindWindow
+        material = .hudWindow
+        state = .active
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func updateLayer() {
+        super.updateLayer()
+        softenMaterial()
+    }
+
+    override func layout() {
+        super.layout()
+        softenMaterial()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        DispatchQueue.main.async { [weak self] in self?.softenMaterial() }
+    }
+
+    /// Turns the stock material (uniform blur, half-opaque white fill) into a progressive blur with a faint dim.
+    /// AppKit has no API for this, so it adjusts the material's own layers. Should a future macOS drop any of them,
+    /// the stock material stays, with its edges faded by `maskImage`.
+    private func softenMaterial() {
+        guard let root = layer, bounds.width > 1, bounds.height > 1 else { return }
+        if shapedSize != bounds.size || blurMask == nil {
+            shapedSize = bounds.size
+            blurMask = Self.edgeRamp(size: bounds.size, alpha: 1)
+        }
+        guard let blurMask else { return }
+
+        var layers: [String: CALayer] = [:]
+        func collect(_ layer: CALayer) {
+            if let name = layer.name { layers[name] = layer }
+            layer.sublayers?.forEach(collect)
+        }
+        collect(root)
+
+        let makeFilter = NSSelectorFromString("filterWithType:")
+        guard let backdrop = layers["backdrop"], let fill = layers["fill"],
+              let filterClass = NSClassFromString("CAFilter") as? NSObject.Type, filterClass.responds(to: makeFilter),
+              let blur = filterClass.perform(makeFilter, with: "variableBlur")?.takeUnretainedValue() as? NSObject
+        else {
+            maskImage = NSImage(cgImage: blurMask, size: bounds.size)
+            return
+        }
+
+        if maskImage != nil { maskImage = nil } // left by an early pass, before AppKit had built the layers
+        blur.setValue(Self.blurRadius, forKey: "inputRadius")
+        blur.setValue(blurMask, forKey: "inputMaskImage")
+        blur.setValue(true, forKey: "inputNormalizeEdges")
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdrop.setValue(1.0, forKey: "scale") // full resolution: the unblurred edge must match the screen exactly
+        backdrop.filters = [blur]
+        fill.backgroundColor = nil
+        fill.contentsGravity = .resize
+        fill.contents = Self.edgeRamp(size: bounds.size, alpha: isDark ? 0.24 : 0.09)
+        // Tints and tone layers cover the whole rectangle evenly, which would show its outline.
+        for layer in backdrop.superlayer?.sublayers ?? [] where layer !== backdrop && layer !== fill {
+            layer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    /// Black image whose alpha rises smoothly from 0 at the edges to `alpha`. Quarter size; it is stretched when drawn.
+    private static func edgeRamp(size: CGSize, alpha: CGFloat) -> CGImage? {
+        let scale: CGFloat = 0.25
+        let width = max(1, Int(size.width * scale)), height = max(1, Int(size.height * scale))
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let py = (CGFloat(y) + 0.5) / scale
+            let dy = max(0, 1 - py / topFade, 1 - (size.height - py) / fade)
+            for x in 0..<width {
+                let px = (CGFloat(x) + 0.5) / scale
+                let dx = max(0, 1 - min(px, size.width - px) / fade)
+                let t = max(0, 1 - hypot(dx, dy))
+                let eased = t * t * t * (t * (t * 6 - 15) + 10)
+                pixels[(y * width + x) * 4 + 3] = UInt8((eased * alpha * 255).rounded())
+            }
+        }
+        return pixels.withUnsafeMutableBytes { raw in
+            CGContext(
+                data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )?.makeImage()
+        }
+    }
+}
+
+private struct GridHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 // MARK: - Control Center Glass Surface Modifier (Pure Native macOS 26 Liquid Glass, No Hover)
 
 private struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let highlighted: Bool
+    /// `.regular` glass gets darker as it grows, so a panel would not match the tile it came from.
+    /// Clear glass with a fixed dim keeps the same gray at any size.
+    var isPanel = false
 
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
-                .glassEffect(.regular, in: shape)
+                .background(Color.black.opacity(isPanel ? 0.32 : 0), in: shape)
+                .glassEffect(isPanel ? .clear : .regular, in: shape)
                 .overlay(
                     shape.strokeBorder(
                         highlighted ? Color.orange.opacity(0.68) : Color.clear,
@@ -510,6 +789,153 @@ private struct ScrollClipDisabledModifier: ViewModifier {
     }
 }
 
+// MARK: - Tile <-> Panel Morph
+
+/// The element a floating panel grows out of and shrinks back into.
+enum PanelOrigin: Hashable {
+    case tool(ControlCenterTileId)
+    case activity
+    case quickHistory
+    case quickSettings
+    case header
+}
+
+enum PanelContent: Equatable {
+    case tool(ControlCenterTileId)
+    case history
+    case settings
+}
+
+struct PanelExpansion: Equatable {
+    var content: PanelContent
+    let origin: PanelOrigin
+    let originRect: CGRect
+}
+
+private struct OriginFramesKey: PreferenceKey {
+    static let defaultValue: [PanelOrigin: CGRect] = [:]
+    static func reduce(value: inout [PanelOrigin: CGRect], nextValue: () -> [PanelOrigin: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Plain reference storage: frame updates must not re-render the grid.
+private final class OriginFrames {
+    var rects: [PanelOrigin: CGRect] = [:]
+}
+
+/// Heights measured inside a panel, used to work out how tall it needs to be.
+private struct PanelFit: Equatable {
+    var viewport: CGFloat = 0
+    var content: CGFloat = 0
+}
+
+private struct PanelFitKey: PreferenceKey {
+    static let defaultValue = PanelFit()
+    static func reduce(value: inout PanelFit, nextValue: () -> PanelFit) {
+        let next = nextValue()
+        value = PanelFit(viewport: max(value.viewport, next.viewport), content: max(value.content, next.content))
+    }
+}
+
+private struct NaturalHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The scrolling part of a panel. It reports its content's height so the panel can shrink to fit.
+private struct PanelScrollView<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            content.background(GeometryReader { geo in
+                Color.clear.preference(key: PanelFitKey.self, value: PanelFit(content: geo.size.height))
+            })
+        }
+        .background(GeometryReader { geo in
+            Color.clear.preference(key: PanelFitKey.self, value: PanelFit(viewport: geo.size.height))
+        })
+    }
+}
+
+/// Calls back with the height at which the panel shows all its content without scrolling.
+private struct NaturalHeightReader: ViewModifier {
+    let onChange: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .backgroundPreferenceValue(PanelFitKey.self) { fit in
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: NaturalHeightKey.self,
+                        value: fit.content > 0 ? (geo.size.height - fit.viewport + fit.content).rounded(.up) : 0
+                    )
+                }
+            }
+            .onPreferenceChange(NaturalHeightKey.self) { if $0 > 0 { onChange($0) } }
+    }
+}
+
+/// One glass surface whose frame and corner radius are interpolated between the tile and the panel.
+/// Tile and panel contents only cross-fade inside it, so nothing jumps when the real tile takes over again.
+private struct MorphingPanel<Tile: View, Panel: View>: View, Animatable {
+    var progress: CGFloat
+    let from: CGRect
+    let fromRadius: CGFloat
+    var to: CGRect
+    let highlighted: Bool
+    @ViewBuilder let tile: Tile
+    @ViewBuilder let panel: Panel
+
+    /// The panel's height animates too: it follows its content while open.
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, to.height) }
+        set {
+            progress = newValue.first
+            to.size.height = newValue.second
+        }
+    }
+
+    private func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * progress }
+
+    private func ramp(_ start: CGFloat, _ end: CGFloat) -> Double {
+        let t = min(max((progress - start) / (end - start), 0), 1)
+        return Double(t * t * (3 - 2 * t))
+    }
+
+    var body: some View {
+        let width = max(1, lerp(from.width, to.width))
+        let height = max(1, lerp(from.height, to.height))
+        let radius = min(lerp(fromRadius, 24), min(width, height) / 2)
+        let shape = RoundedRectangle(cornerRadius: max(0, radius), style: .continuous)
+
+        ZStack {
+            Color.clear
+                .overlay(alignment: .top) {
+                    panel
+                        .frame(width: to.width, height: to.height)
+                        .scaleEffect(width / to.width, anchor: .top)
+                        .opacity(ramp(0.15, 0.65))
+                }
+            tile
+                .frame(width: from.width, height: from.height)
+                .scaleEffect(1 + 0.25 * max(0, progress))
+                .opacity(1 - ramp(0, 0.35))
+                .allowsHitTesting(false)
+        }
+        .frame(width: width, height: height)
+        .clipShape(shape)
+        .modifier(ControlCenterGlassModifier(shape: shape, highlighted: false, isPanel: true))
+        .overlay(
+            shape
+                .strokeBorder(Color.orange.opacity(highlighted ? 0.68 : 0), lineWidth: 1.2)
+                .opacity(1 - ramp(0, 0.5))
+        )
+        .position(x: lerp(from.midX, to.midX), y: lerp(from.midY, to.midY))
+    }
+}
+
 // MARK: - Control Center Root View
 
 struct ControlCenterRootView: View {
@@ -528,16 +954,23 @@ struct ControlCenterRootView: View {
     var onClosePanel: () -> Void = {}
 
     @StateObject private var store = ControlCenterStore()
-    @Namespace private var morphNS
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // Strict 4-column Control Center unit grid (100% pixel-aligned)
     private let cell: CGFloat = 68
     private let gap: CGFloat = 10
     private var pillW: CGFloat { cell * 2 + gap } // 146
+    private var tripleW: CGFloat { cell * 3 + gap * 2 } // 224
     private var gridW: CGFloat { cell * 4 + gap * 3 } // 302
 
-    @State private var activeToolDetail: ControlCenterTileId? = nil
-    @State private var showFullSheet: FullSheetMode? = nil
+    // Floating panel: `morph` runs 0 (tile) -> 1 (panel).
+    @State private var expansion: PanelExpansion? = nil
+    @State private var morph: CGFloat = 0
+    @State private var isCollapsing = false
+    @State private var collapseToken = 0
+    @State private var originFrames = OriginFrames()
+    @State private var gridHeight: CGFloat = 0
+    @State private var showsCheckResult = false
     @State private var isEditing = false
     @State private var refreshSpinAngle: Double = 0
 
@@ -545,6 +978,9 @@ struct ControlCenterRootView: View {
     @State private var resizingId: ControlCenterTileId? = nil
     @State private var resizeDelta: CGSize = .zero
     @State private var draggingId: ControlCenterTileId? = nil
+    @State private var dragTranslation: CGSize = .zero
+    /// Arrangement shown while a tile is being dragged or resized; saved on release.
+    @State private var draft: [ControlCenterTileItem]? = nil
 
     // Per-tool detail state
     @State private var selectedClaudeAccountId: String = ""
@@ -561,9 +997,82 @@ struct ControlCenterRootView: View {
     @State private var syncClientSecretInput: String = ""
     @State private var showSyncCreds: Bool = false
 
-    enum FullSheetMode: Equatable {
-        case history
-        case settings
+    private static let maxPanelHeight: CGFloat = 540
+
+    @State private var panelHeight: CGFloat = ControlCenterRootView.maxPanelHeight
+
+    private var panelRect: CGRect {
+        CGRect(
+            x: ControlCenterPanelController.sideMargin + 38,
+            y: 28,
+            width: ControlCenterPanelController.contentWidth - 76,
+            height: panelHeight
+        )
+    }
+
+    /// Shrinks or grows the open panel to its content; longer content scrolls.
+    private func fitPanel(to height: CGFloat, for content: PanelContent) {
+        guard expansion?.content == content, !isCollapsing else { return }
+        // Native controls round differently at each height, so the measurement wobbles by a point or two.
+        // Leave that much slack and ignore smaller changes, or the panel would never settle.
+        let fitted = min(max(height + 2, 120), Self.maxPanelHeight)
+        guard abs(fitted - panelHeight) >= 3 else { return }
+        withAnimation(morph == 0 || reduceMotion ? nil : Self.reflow) { panelHeight = fitted }
+    }
+
+    /// The window overlaps the menu bar by 20pt; the blur starts right below it.
+    private static let backdropTop: CGFloat = 20
+
+    /// Follows the tile grid, and the floating panel while one is open.
+    private var backdropHeight: CGFloat {
+        let fadeOut: CGFloat = 60
+        let openHeight = panelRect.maxY + 38
+        return gridHeight + (openHeight - gridHeight) * morph - Self.backdropTop + fadeOut
+    }
+
+    private func openPanel(_ content: PanelContent, from origin: PanelOrigin) {
+        collapseToken += 1
+        isCollapsing = false
+        morph = 0
+        panelHeight = Self.maxPanelHeight
+        expansion = PanelExpansion(
+            content: content,
+            origin: origin,
+            originRect: originFrames.rects[origin] ?? panelRect.insetBy(dx: 40, dy: 60)
+        )
+        // Start on the next pass, once the surface has been laid out exactly over the tile.
+        DispatchQueue.main.async {
+            withAnimation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.40, dampingFraction: 0.90)) {
+                morph = 1
+            }
+        }
+    }
+
+    private func closePanel() {
+        guard expansion != nil, !isCollapsing else { return }
+        collapseToken += 1
+        let token = collapseToken
+        isCollapsing = true
+        // Critically damped: lands on the tile without bouncing past it.
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.36, dampingFraction: 1)) {
+            morph = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.62) {
+            guard token == collapseToken else { return }
+            expansion = nil
+            isCollapsing = false
+        }
+    }
+
+    /// Reports the element's frame and hides it while the morphing surface stands in for it.
+    private func panelOrigin<Content: View>(_ origin: PanelOrigin, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .opacity(expansion?.origin == origin && !reduceMotion ? 0 : 1)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: OriginFramesKey.self, value: [origin: geo.frame(in: .named("ccRoot"))])
+                }
+            )
     }
 
     private func refreshAll() {
@@ -577,59 +1086,69 @@ struct ControlCenterRootView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
+            BackdropBlurView()
+                .frame(height: max(0, backdropHeight))
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, Self.backdropTop)
+                .allowsHitTesting(false)
+
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if activeToolDetail != nil {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                            activeToolDetail = nil
-                        }
-                    } else if showFullSheet != nil {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                            showFullSheet = nil
-                        }
+                    if expansion != nil {
+                        closePanel()
                     } else if isEditing {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            isEditing = false
-                        }
+                        toggleEditing()
                     } else {
                         onClosePanel()
                     }
                 }
 
-            if let toolId = activeToolDetail {
-                toolDetailFloatingPanel(for: toolId)
-                    .padding(.horizontal, 38)
-                    .padding(.top, 28)
-                    .padding(.bottom, 38)
-                    .matchedGeometryEffect(id: "cc_tile_\(toolId.rawValue)", in: morphNS)
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.86, anchor: .center).combined(with: .opacity),
-                        removal: .scale(scale: 0.88, anchor: .center).combined(with: .opacity)
-                    ))
-            } else if let mode = showFullSheet {
-                Group {
-                    switch mode {
-                    case .history:
-                        historyFloatingPanel
-                            .matchedGeometryEffect(id: "cc_sheet_history", in: morphNS)
-                    case .settings:
-                        settingsFloatingPanel
-                            .matchedGeometryEffect(id: "cc_sheet_settings", in: morphNS)
+            controlCenterGrid
+                .modifier(ControlCenterInk())
+                .scaleEffect(reduceMotion ? 1 : 1 - 0.05 * morph)
+                .opacity(Double(1 - min(max(morph * 1.4, 0), 1)))
+                .allowsHitTesting(expansion == nil || isCollapsing)
+
+            if let expansion {
+                MorphingPanel(
+                    progress: morph,
+                    from: reduceMotion ? panelRect : expansion.originRect,
+                    fromRadius: originRadius(expansion),
+                    to: panelRect,
+                    highlighted: originIsHighlighted(expansion.origin)
+                ) {
+                    if !reduceMotion { originLabel(expansion.origin) }
+                } panel: {
+                    ZStack {
+                        switch expansion.content {
+                        case .tool(let id):
+                            toolDetailFloatingPanel(for: id)
+                                .modifier(NaturalHeightReader { fitPanel(to: $0, for: .tool(id)) })
+                                .transition(.opacity)
+                        case .history:
+                            historyFloatingPanel
+                                .modifier(NaturalHeightReader { fitPanel(to: $0, for: .history) })
+                                .transition(.opacity)
+                        case .settings:
+                            settingsFloatingPanel
+                                .modifier(NaturalHeightReader { fitPanel(to: $0, for: .settings) })
+                                .transition(.opacity)
+                        }
                     }
                 }
-                .padding(.horizontal, 38)
-                .padding(.top, 28)
-                .padding(.bottom, 38)
-                .transition(.asymmetric(
-                    insertion: .scale(scale: 0.84, anchor: .center).combined(with: .opacity),
-                    removal: .scale(scale: 0.86, anchor: .center).combined(with: .opacity)
-                ))
-            } else {
-                controlCenterGrid
+                .modifier(ControlCenterInk())
+                .opacity(reduceMotion ? Double(morph) : 1)
+                .allowsHitTesting(!isCollapsing)
             }
         }
-        .frame(width: ControlCenterPanelController.panelWidth, height: ControlCenterPanelController.panelHeight, alignment: .top)
+        .coordinateSpace(name: "ccRoot")
+        .onPreferenceChange(GridHeightKey.self) { height in
+            withAnimation(gridHeight == 0 ? nil : Self.reflow) { gridHeight = height }
+        }
+        .onPreferenceChange(OriginFramesKey.self) { [originFrames] in originFrames.rects = $0 }
+        .frame(width: ControlCenterPanelController.panelWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(Color.clear)
     }
 
@@ -638,7 +1157,7 @@ struct ControlCenterRootView: View {
     private var controlCenterGrid: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 10) {
-                topAppInfoRow
+                panelOrigin(.header) { topAppInfoRow }
                 gridModules
 
                 // Hidden tiles drawer when in Edit Mode (tap + to restore)
@@ -648,20 +1167,21 @@ struct ControlCenterRootView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Thêm lại thẻ đã ẩn")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .modifier(ControlCenterGlassModifier(shape: Capsule(), highlighted: false))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(hidden) { item in
                                         Button {
                                             withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-                                                store.setVisible(item.id, true)
+                                                store.show(item.id)
                                             }
                                         } label: {
                                             HStack(spacing: 4) {
                                                 Image(systemName: "plus.circle.fill")
                                                     .font(.system(size: 11))
-                                                    .foregroundStyle(Color.accentColor)
+                                                    .foregroundStyle(.white)
                                                 Text(item.id.displayName)
                                                     .font(.caption2.weight(.medium))
                                             }
@@ -681,9 +1201,7 @@ struct ControlCenterRootView: View {
                 // Bottom Control Center Footer (like "Edit Controls")
                 HStack(spacing: 8) {
                     Button {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                            isEditing.toggle()
-                        }
+                        toggleEditing()
                     } label: {
                         Text(isEditing ? "Xong" : "Edit Controls")
                             .font(.caption.weight(.semibold))
@@ -713,246 +1231,310 @@ struct ControlCenterRootView: View {
             .padding(.horizontal, 51)
             .padding(.top, 28)
             .padding(.bottom, 42)
+            .frame(width: ControlCenterPanelController.contentWidth)
             .frame(maxWidth: .infinity)
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: GridHeightKey.self, value: geo.size.height)
+            })
         }
         .modifier(ScrollClipDisabledModifier())
     }
 
-    @ViewBuilder
-    private var gridModules: some View {
-        let visibleAI = store.items.filter { $0.visible && $0.id.providerKind != nil }
-        let showActivity = store.item(for: .activity7d).visible
-        let showQuick = store.item(for: .quickActions).visible
+    private var pitch: CGFloat { cell + gap }
 
-        let pills = visibleAI.filter { $0.style == .pill }
-        let circles = visibleAI.filter { $0.style == .circle }
-        let squares = visibleAI.filter { $0.style == .square }
-
-        // Top block: pair first 2 pills on left + Activity 7d square on right (exact 146 + 10 + 146 = 302)
-        if showActivity && pills.count >= 2 {
-            HStack(alignment: .top, spacing: gap) {
-                VStack(spacing: gap) {
-                    editableTileWrapper(pills[0]) { aiTile(pills[0]) }
-                    editableTileWrapper(pills[1]) { aiTile(pills[1]) }
-                }
-                .frame(width: pillW)
-
-                editableTileWrapper(store.item(for: .activity7d)) {
-                    activitySquareTile
-                }
-                .frame(width: pillW)
-            }
-            .frame(width: gridW, alignment: .leading)
-            renderRemainingAi(pills: Array(pills.dropFirst(2)), circles: circles, squares: squares)
-        } else {
-            renderRemainingAi(pills: pills, circles: circles, squares: squares)
-            if showActivity {
-                editableTileWrapper(store.item(for: .activity7d)) {
-                    activityWideTile
-                }
-            }
-        }
-
-        // Quick Actions Row (exact 4 x 68 + 3 x 10 = 302)
-        if showQuick {
-            editableTileWrapper(store.item(for: .quickActions)) {
-                HStack(spacing: gap) {
-                    quickCircleButton(icon: "clock.arrow.circlepath", label: "Lịch sử") {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                            showFullSheet = .history
-                        }
-                    }
-                    .matchedGeometryEffect(id: "cc_sheet_history", in: morphNS)
-
-                    quickCircleButton(icon: "arrow.clockwise", label: "Làm mới", spinAngle: refreshSpinAngle) {
-                        withAnimation(.easeInOut(duration: 0.55)) {
-                            refreshSpinAngle += 360
-                        }
-                        refreshAll()
-                    }
-
-                    quickCircleButton(icon: "gearshape", label: "Cài đặt") {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                            showFullSheet = .settings
-                        }
-                    }
-                    .matchedGeometryEffect(id: "cc_sheet_settings", in: morphNS)
-
-                    quickCircleButton(icon: "power", label: "Thoát") {
-                        NSApp.terminate(nil)
-                    }
-                }
-                .frame(width: gridW)
-            }
+    private func toggleEditing() {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            if isEditing { store.finishEditing() }
+            isEditing.toggle()
         }
     }
 
-    @ViewBuilder
-    private func renderRemainingAi(
-        pills: [ControlCenterTileItem],
-        circles: [ControlCenterTileItem],
-        squares: [ControlCenterTileItem]
-    ) -> some View {
-        // Squares (2x2): exact 146x146 each
-        let sqPairs = (squares.count + 1) / 2
-        ForEach(0..<sqPairs, id: \.self) { r in
-            HStack(alignment: .top, spacing: gap) {
-                editableTileWrapper(squares[r * 2]) { aiTile(squares[r * 2]) }
-                if r * 2 + 1 < squares.count {
-                    editableTileWrapper(squares[r * 2 + 1]) { aiTile(squares[r * 2 + 1]) }
-                } else {
-                    Spacer(minLength: 0)
+    private func origin(of pos: GridPos) -> CGPoint {
+        CGPoint(x: CGFloat(pos.col) * pitch, y: CGFloat(pos.row) * pitch)
+    }
+
+    private var gridModules: some View {
+        let items = (draft ?? store.items).filter { $0.visible && $0.pos != nil }
+        let layout = TileGrid.layout(of: items)
+        // Editing always leaves one empty row to move tiles into.
+        let savedRows = TileGrid.rowCount(store.items, TileGrid.layout(of: store.items))
+        let rows = max(1, isEditing ? max(TileGrid.rowCount(items, layout), savedRows + 1) : savedRows)
+
+        return ZStack(alignment: .topLeading) {
+            if isEditing {
+                emptySlots(rows: rows, occupied: TileGrid.occupied(items, layout))
+                    .transition(.opacity)
+            }
+            ForEach(items) { item in
+                gridTile(item)
+            }
+        }
+        .frame(width: gridW, height: CGFloat(rows) * pitch - gap, alignment: .topLeading)
+    }
+
+    private func emptySlots(rows: Int, occupied: Set<GridPos>) -> some View {
+        ForEach(0..<(rows * TileGrid.columns), id: \.self) { index in
+            let pos = GridPos(col: index % TileGrid.columns, row: index / TileGrid.columns)
+            let point = origin(of: pos)
+            Circle()
+                .fill(Color.black.opacity(0.08))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                .frame(width: cell, height: cell)
+                .opacity(occupied.contains(pos) ? 0 : 1)
+                .offset(x: point.x, y: point.y)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func gridTile(_ item: ControlCenterTileItem) -> some View {
+        let isDragged = draggingId == item.id
+        let isResized = resizingId == item.id
+        // A dragged tile follows the pointer from where it was picked up; the others follow the draft layout.
+        let saved = store.item(for: item.id)
+        let slot = origin(of: (isDragged ? saved.pos : item.pos) ?? GridPos(col: 0, row: 0))
+        let size = isResized ? liveDimensions(for: saved) : baseSize(for: item)
+        let x = min(slot.x, gridW - size.width) + (isDragged ? dragTranslation.width : 0)
+        let y = slot.y + (isDragged ? dragTranslation.height : 0)
+
+        return editableTileWrapper(isResized ? saved : item, size: size) {
+            switch item.id {
+            case .activity7d:
+                panelOrigin(.activity) {
+                    if item.style == .wide { activityWideTile } else { activitySquareTile }
+                }
+            case .quickActions: quickActionsRow
+            default: aiTile(isResized ? saved : item)
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .scaleEffect(isDragged ? 1.05 : 1)
+        .shadow(color: .black.opacity(isDragged ? 0.28 : 0), radius: 14, y: 8)
+        .offset(x: x, y: y)
+        .zIndex(isDragged || isResized ? 20 : 0)
+        .transition(.scale(scale: 0.6).combined(with: .opacity))
+    }
+
+    private var quickActionsRow: some View {
+        HStack(spacing: gap) {
+            panelOrigin(.quickHistory) {
+                quickCircleButton(icon: "clock.arrow.circlepath", label: "Lịch sử") {
+                    openPanel(.history, from: .quickHistory)
                 }
             }
-            .frame(width: gridW, alignment: .leading)
-        }
 
-        // Pair 2 circles (68+10+68=146) + 1 pill (146) -> exact 302
-        let pairCount = min(circles.count / 2, pills.count)
-        ForEach(0..<pairCount, id: \.self) { i in
-            HStack(alignment: .top, spacing: gap) {
-                editableTileWrapper(circles[i * 2]) { aiTile(circles[i * 2]) }
-                editableTileWrapper(circles[i * 2 + 1]) { aiTile(circles[i * 2 + 1]) }
-                editableTileWrapper(pills[i]) { aiTile(pills[i]) }
+            quickCircleButton(icon: "arrow.clockwise", label: "Làm mới", spinAngle: refreshSpinAngle) {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    refreshSpinAngle += 360
+                }
+                refreshAll()
             }
-            .frame(width: gridW, alignment: .leading)
-        }
 
-        let leftCircles = Array(circles.dropFirst(pairCount * 2))
-        let leftPills = Array(pills.dropFirst(pairCount))
-
-        let pillRowCount = (leftPills.count + 1) / 2
-        ForEach(0..<pillRowCount, id: \.self) { r in
-            HStack(alignment: .top, spacing: gap) {
-                editableTileWrapper(leftPills[r * 2]) { aiTile(leftPills[r * 2]) }
-                if r * 2 + 1 < leftPills.count {
-                    editableTileWrapper(leftPills[r * 2 + 1]) { aiTile(leftPills[r * 2 + 1]) }
-                } else {
-                    Spacer(minLength: 0)
+            panelOrigin(.quickSettings) {
+                quickCircleButton(icon: "gearshape", label: "Cài đặt") {
+                    openPanel(.settings, from: .quickSettings)
                 }
             }
-            .frame(width: gridW, alignment: .leading)
-        }
 
-        if !leftCircles.isEmpty {
-            let circleRows: [[ControlCenterTileItem]] = stride(from: 0, to: leftCircles.count, by: 4).map { idx in
-                Array(leftCircles[idx..<min(idx + 4, leftCircles.count)])
-            }
-            ForEach(Array(circleRows.enumerated()), id: \.offset) { _, row in
-                HStack(alignment: .top, spacing: gap) {
-                    ForEach(row) { c in
-                        editableTileWrapper(c) { aiTile(c) }
-                    }
-                    if row.count < 4 {
-                        Spacer(minLength: 0)
-                    }
-                }
-                .frame(width: gridW, alignment: .leading)
+            quickCircleButton(icon: "power", label: "Thoát") {
+                NSApp.terminate(nil)
             }
         }
+        .frame(width: gridW)
+    }
+
+    // MARK: - Dragging and resizing
+
+    private static let reflow = Animation.spring(response: 0.34, dampingFraction: 0.80)
+
+    /// Re-arranges the other tiles, animated, only when the outcome actually changes.
+    private func updateDraft(_ next: [ControlCenterTileItem]) {
+        guard next != (draft ?? store.items) else { return }
+        withAnimation(Self.reflow) { draft = next }
+    }
+
+    private func commitDraft() {
+        withAnimation(Self.reflow) {
+            if let draft { store.items = draft }
+            draft = nil
+            draggingId = nil
+            dragTranslation = .zero
+            resizingId = nil
+            resizeDelta = .zero
+        }
+    }
+
+    private func moveGesture(_ id: ControlCenterTileId) -> some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .onChanged { val in
+                guard resizingId == nil, let start = store.item(for: id).pos else { return }
+                if draggingId == nil {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) { draggingId = id }
+                }
+                guard draggingId == id else { return }
+                dragTranslation = val.translation
+                let span = TileGrid.span(store.item(for: id))
+                let lastRow = TileGrid.rowCount(store.items, TileGrid.layout(of: store.items))
+                let target = GridPos(
+                    col: min(max(start.col + Int((val.translation.width / pitch).rounded()), 0), TileGrid.columns - span.cols),
+                    row: min(max(start.row + Int((val.translation.height / pitch).rounded()), 0), lastRow)
+                )
+                updateDraft(store.preview(id, at: target))
+            }
+            .onEnded { _ in
+                if draggingId == id { commitDraft() }
+            }
+    }
+
+    private func resizeGesture(_ id: ControlCenterTileId) -> some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .onChanged { val in
+                guard draggingId == nil else { return }
+                let item = store.item(for: id)
+                // Activity only has two designs, so it snaps instead of stretching.
+                if id != .activity7d { resizingId = id }
+                resizeDelta = val.translation
+                updateDraft(store.preview(id, style: snapStyle(for: item, delta: val.translation)))
+            }
+            .onEnded { _ in commitDraft() }
     }
 
     // MARK: - Top 1x4 Header Bar (No Logo: App Info + Update + Extension)
 
+    private static let headerShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+
     private var topAppInfoRow: some View {
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 6) {
-                    Text("Usage Follow")
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("v\(appVer)")
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(ingestServer.isListening ? Color.green : Color.orange)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(updaterService.hasUpdate ? "Có bản cập nhật mới" : (ingestServer.isListening ? "Đang kết nối · 47821" : "Đang khởi động..."))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
+        topAppInfoContent
+            .contentShape(Self.headerShape)
+            .modifier(ControlCenterGlassModifier(shape: Self.headerShape, highlighted: updaterService.hasUpdate))
+    }
 
-            Spacer(minLength: 4)
-
-            Button {
-                if updaterService.hasUpdate {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                        showFullSheet = .settings
-                    }
-                } else {
-                    Task { await updaterService.checkForUpdates(silent: false) }
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    HStack(spacing: 4) {
-                        Image(systemName: updaterService.checking ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(updaterService.hasUpdate ? "Mới" : "Cập nhật")
-                            .font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundStyle(updaterService.hasUpdate ? Color.accentColor : .primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.primary.opacity(0.08), in: Capsule())
-
-                    if updaterService.hasUpdate {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 6, height: 6)
-                            .offset(x: 1, y: -1)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .help(updaterService.hasUpdate ? "Có bản cập nhật mới" : "Kiểm tra cập nhật")
-
-            Button {
-                updaterService.openExtensionFolder()
-            } label: {
-                Image(systemName: "puzzlepiece.extension")
+    /// Laid out like the Display / Sound modules: small title on top, then icon + content + round buttons.
+    private var topAppInfoContent: some View {
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.2"
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("Usage Follow")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 28, height: 28)
-                    .background(Color.primary.opacity(0.08), in: Circle())
+                Text(appVer)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
-            .help("Mở thư mục Browser Extension")
+            HStack(spacing: 8) {
+                Image(systemName: ingestServer.isListening ? "dot.radiowaves.left.and.right" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ingestServer.isListening ? Color.primary : Color.orange)
+                    .frame(width: 18)
+                headerStatus
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                headerButton(
+                    icon: updaterService.checking ? "arrow.triangle.2.circlepath" : "arrow.down",
+                    help: updaterService.hasUpdate ? "Có bản cập nhật mới" : "Kiểm tra cập nhật",
+                    prominent: updaterService.hasUpdate
+                ) {
+                    if updaterService.hasUpdate {
+                        openPanel(.settings, from: .header)
+                    } else {
+                        Task {
+                            await updaterService.checkForUpdates(silent: false)
+                            showsCheckResult = true
+                            try? await Task.sleep(nanoseconds: 4_000_000_000)
+                            showsCheckResult = false
+                        }
+                    }
+                }
+                headerButton(icon: "puzzlepiece.extension", help: "Mở thư mục Browser Extension") {
+                    updaterService.openExtensionFolder()
+                }
+            }
+            .frame(height: 26)
         }
-        .padding(.horizontal, 14)
-        .frame(width: gridW, height: 48)
-        .contentShape(Capsule())
-        .modifier(ControlCenterGlassModifier(shape: Capsule(), highlighted: updaterService.hasUpdate))
+        .lineLimit(1)
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .padding(.bottom, 1)
+        .frame(width: gridW, height: 62)
+    }
+
+    @ViewBuilder
+    private var headerStatus: some View {
+        if updaterService.downloading {
+            HStack(spacing: 8) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.16))
+                        Capsule()
+                            .fill(Color.primary)
+                            .frame(width: geo.size.width * CGFloat(min(max(updaterService.downloadProgress, 0), 1)))
+                    }
+                }
+                .frame(height: 5)
+                Text("\(Int((min(max(updaterService.downloadProgress, 0), 1) * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+            }
+        } else {
+            Text(headerStatusText)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var headerStatusText: String {
+        if updaterService.checking { return "Đang kiểm tra cập nhật" }
+        if let manifest = updaterService.availableManifest { return "Có bản mới \(manifest.version)" }
+        if showsCheckResult { return updaterService.error == nil ? "Đang dùng bản mới nhất" : "Không kiểm tra được" }
+        return ingestServer.isListening ? "Đang kết nối · 47821" : "Chưa mở được cổng 47821"
+    }
+
+    private func headerButton(icon: String, help: String, prominent: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(prominent ? Color.white : Color.primary)
+                .frame(width: 26, height: 26)
+                .background(prominent ? Color.accentColor : Color.primary.opacity(0.10), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     // MARK: - Zero-Shift In-Place Edit Overlay (- Remove Badge + Real-Time Mouse Resize)
 
-    private func baseSize(for style: ControlCenterTileStyle) -> CGSize {
-        switch style {
-        case .circle: return CGSize(width: cell, height: cell)
-        case .pill: return CGSize(width: pillW, height: cell)
-        case .square: return CGSize(width: pillW, height: pillW)
-        }
+    private func baseSize(for item: ControlCenterTileItem) -> CGSize {
+        let span = TileGrid.span(item)
+        return CGSize(width: CGFloat(span.cols) * pitch - gap, height: CGFloat(span.rows) * pitch - gap)
+    }
+
+    private func resizedDimensions(for item: ControlCenterTileItem, delta: CGSize) -> CGSize {
+        let base = baseSize(for: item)
+        return CGSize(
+            width: min(max(cell, base.width + delta.width), gridW),
+            height: min(max(cell, base.height + delta.height), pillW)
+        )
     }
 
     private func liveDimensions(for item: ControlCenterTileItem) -> CGSize {
-        let base = baseSize(for: item.style)
-        guard resizingId == item.id else { return base }
-        let w = min(max(cell, base.width + resizeDelta.width), pillW)
-        let h = min(max(cell, base.height + resizeDelta.height), pillW)
-        return CGSize(width: w, height: h)
+        guard resizingId == item.id else { return baseSize(for: item) }
+        return resizedDimensions(for: item, delta: resizeDelta)
     }
 
-    private func snapStyle(for size: CGSize) -> ControlCenterTileStyle {
+    private func snapStyle(for item: ControlCenterTileItem, delta: CGSize) -> ControlCenterTileStyle {
+        let size = resizedDimensions(for: item, delta: delta)
         let mid = (cell + pillW) / 2
+        if item.id == .activity7d {
+            let wantsWide = size.width >= (pillW + gridW) / 2 && !(item.style == .wide && size.height >= mid)
+            return wantsWide ? .wide : .square
+        }
         if size.height >= mid {
             return .square
+        } else if size.width >= (tripleW + gridW) / 2 {
+            return .wide
+        } else if size.width >= (pillW + tripleW) / 2 {
+            return .triple
         } else if size.width >= mid {
             return .pill
         } else {
@@ -960,89 +1542,104 @@ struct ControlCenterRootView: View {
         }
     }
 
-    @ViewBuilder
     private func editableTileWrapper<Content: View>(
         _ item: ControlCenterTileItem,
+        size: CGSize,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        ZStack {
+        ZStack(alignment: .topLeading) {
             content()
                 .allowsHitTesting(!isEditing)
         }
-        .opacity(draggingId == item.id ? 0.55 : 1.0)
-        .zIndex(resizingId == item.id ? 20 : 0)
         .contentShape(Rectangle())
-        .applyIf(isEditing) { view in
-            view
-                .onDrag {
-                    draggingId = item.id
-                    return NSItemProvider(object: item.id.rawValue as NSString)
-                }
-                .onDrop(
-                    of: [UTType.plainText],
-                    delegate: ControlCenterTileDropDelegate(
-                        targetId: item.id,
-                        draggingId: $draggingId,
-                        store: store
-                    )
-                )
-        }
+        .applyIf(isEditing) { $0.gesture(moveGesture(item.id)) }
         .overlay(alignment: .topLeading) {
-                if isEditing {
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            store.setVisible(item.id, false)
-                        }
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 20, height: 20)
-                            .background(Color.black.opacity(0.68), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8))
+            if isEditing {
+                Button {
+                    withAnimation(Self.reflow) { store.hide(item.id) }
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.black.opacity(0.8))
+                        .frame(width: 20, height: 20)
+                        .background(Color(white: 0.86), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .offset(x: -5, y: -5)
+            }
+        }
+        .overlay {
+            if isEditing && item.id.supportsResize {
+                let arc = ResizeCornerArc(cornerRadius: size.height > 100 ? 26 : cell / 2)
+                ZStack {
+                    // Dark edge under the white arc keeps it readable on light and dark backgrounds.
+                    arc.stroke(Color.black.opacity(0.35), style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
+                    arc.stroke(Color.white, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if isEditing && item.id.supportsResize {
+                Color.clear
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(Self.reflow) { store.cycleStyle(item.id) }
                     }
-                    .buttonStyle(.plain)
-                    .offset(x: -5, y: -5)
-                }
+                    .gesture(resizeGesture(item.id))
+                    .help("Kéo trực tiếp theo chuột hoặc bấm để đổi kích thước")
             }
-            .overlay(alignment: .bottomTrailing) {
-                if isEditing && item.id.supportsResize {
-                    ResizeCornerArc()
-                        .stroke(Color.white.opacity(0.95), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                        .frame(width: 18, height: 18)
-                        .padding(3)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-                                store.cycleStyle(item.id)
-                            }
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                                .onChanged { val in
-                                    resizingId = item.id
-                                    resizeDelta = val.translation
-                                }
-                                .onEnded { val in
-                                    let base = baseSize(for: item.style)
-                                    let finalSize = CGSize(
-                                        width: min(max(cell, base.width + val.translation.width), pillW),
-                                        height: min(max(cell, base.height + val.translation.height), pillW)
-                                    )
-                                    let snapped = snapStyle(for: finalSize)
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-                                        resizingId = nil
-                                        resizeDelta = .zero
-                                        store.setStyle(item.id, snapped)
-                                    }
-                                }
-                        )
-                        .help("Kéo trực tiếp theo chuột hoặc bấm để đổi kích thước")
-                }
-            }
+        }
     }
 
     // MARK: - Tile Views (No Hover Effects, Matched Geometry Morph)
+
+    private var agyGroupQuotas: [TileQuotaGroup] {
+        func group(_ title: String, _ shortTitle: String, _ keywords: [String]) -> TileQuotaGroup {
+            let windows = agyService.quotaGroups.first { group in
+                keywords.contains { group.name.lowercased().contains($0) }
+            }?.windows ?? []
+            func percent(_ labels: [String]) -> Double? {
+                windows.first { w in labels.contains { w.label.lowercased().contains($0) } }?.usedPercent
+            }
+            return TileQuotaGroup(
+                title: title,
+                shortTitle: shortTitle,
+                fiveHour: percent(["5h"]),
+                weekly: percent(["week", "7d"])
+            )
+        }
+        return [group("Gemini", "Gemini", ["gemini"]), group("Claude & GPT", "Claude", ["claude", "gpt"])]
+    }
+
+    /// Real percentages only: Web AI turn-count estimates and the AI Studio RPM estimate stay out of the bars.
+    private func barQuotas(for id: ControlCenterTileId) -> [TileQuota] {
+        let m = quotaMetrics(for: id)
+        let candidates: [(label: String, percent: Double?, isLongWindow: Bool)]
+        switch id {
+        case .aiStudio:
+            candidates = [("RPD", m.inner, false)]
+        case .chatgpt:
+            candidates = [("5h", m.inner, false), (chatgptService.longWindowShortTag, m.outer, true)]
+        case .perplexity, .grok, .poe, .deepseek, .qwen:
+            candidates = [("5h", webAiService.status(for: id.displayName).lastPercent, false)]
+        default:
+            candidates = [("5h", m.inner, false), ("1w", m.outer, true)]
+        }
+        return candidates.compactMap { c in
+            c.percent.map { TileQuota(label: c.label, percent: $0, isLongWindow: c.isLongWindow) }
+        }
+    }
+
+    /// Text beside the name. Dropped when the bars already say the same thing.
+    private func barNote(for id: ControlCenterTileId, quotas: [TileQuota], subtitle: String) -> String {
+        switch id {
+        case .claude, .gemini, .chatgpt: return quotas.isEmpty ? subtitle : ""
+        default: return subtitle
+        }
+    }
 
     private func quotaMetrics(for id: ControlCenterTileId) -> (inner: Double?, outer: Double?, subtitle: String, alert: Bool) {
         switch id {
@@ -1057,12 +1654,9 @@ struct ControlCenterRootView: View {
             return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
 
         case .antigravity:
-            let gem = agyService.quotaGroups.first(where: { $0.name.lowercased().contains("gemini") })
-            let cla = agyService.quotaGroups.first(where: { $0.name.lowercased().contains("claude") || $0.name.lowercased().contains("gpt") })
-            let g5 = gem?.windows.first(where: { $0.label.lowercased().contains("5h") })?.usedPercent
-            let c5 = cla?.windows.first(where: { $0.label.lowercased().contains("5h") })?.usedPercent
-            let g7 = gem?.windows.first(where: { $0.label.lowercased().contains("week") || $0.label.lowercased().contains("7d") })?.usedPercent
-            let c7 = cla?.windows.first(where: { $0.label.lowercased().contains("week") || $0.label.lowercased().contains("7d") })?.usedPercent
+            let groups = agyGroupQuotas
+            let (g5, g7) = (groups[0].fiveHour, groups[0].weekly)
+            let (c5, c7) = (groups[1].fiveHour, groups[1].weekly)
             let inner = [g5, c5].compactMap { $0 }.max() ?? agyService.maxUsedPercent
             let outer = [g7, c7].compactMap { $0 }.max()
             let sub: String = {
@@ -1118,80 +1712,148 @@ struct ControlCenterRootView: View {
         }
     }
 
-    /// Unified dynamic AI tile that follows real-time drag dimensions smoothly (circle <-> pill <-> square)
-    /// and locks to exact unit-grid dimensions (68x68, 146x68, 146x146) when idle.
+    /// Unified dynamic AI tile that follows real-time drag dimensions smoothly (circle <-> pill <-> triple <-> wide <-> square)
+    /// and locks to exact unit-grid dimensions (68x68, 146x68, 224x68, 302x68, 146x146) when idle.
+    /// True for a line like "1w 88%" at or above the 80% warning level.
+    private static func isAlertText(_ line: String) -> Bool {
+        guard let percent = line.split(separator: " ").last, percent.hasSuffix("%") else { return false }
+        return (Double(percent.dropLast()) ?? 0) >= 80
+    }
+
+    /// "+1%", "+0.25%", "12%": no padding zeros, so it stays on one line in the Activity tile.
+    private static func shortPercent(_ value: Double, signed: Bool) -> String {
+        var text = String(format: signed ? "%+.2f" : "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text + "%"
+    }
+
+    private func tileShape(_ dims: CGSize) -> RoundedRectangle {
+        let isTall = dims.height >= (cell + pillW) * 0.48
+        return RoundedRectangle(cornerRadius: isTall ? 26 : min(dims.width, dims.height) / 2, style: .continuous)
+    }
+
     private func aiTile(_ item: ControlCenterTileItem) -> some View {
+        let id = item.id
+        let m = quotaMetrics(for: id)
+        let shape = tileShape(liveDimensions(for: item))
+
+        return panelOrigin(.tool(id)) {
+            Button {
+                openPanel(.tool(id), from: .tool(id))
+            } label: {
+                aiTileLabel(item).contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .help("\(id.displayName) · \(m.subtitle)")
+            .modifier(ControlCenterGlassModifier(shape: shape, highlighted: m.alert))
+        }
+    }
+
+    private func aiTileLabel(_ item: ControlCenterTileItem) -> some View {
         let id = item.id
         let m = quotaMetrics(for: id)
         let dims = liveDimensions(for: item)
         let isWide = dims.width >= (cell + pillW) * 0.48
         let isTall = dims.height >= (cell + pillW) * 0.48
-        let cornerR: CGFloat = isTall ? 26 : (min(dims.width, dims.height) / 2)
-        let shape = RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+        let isLong = !isTall && dims.width >= (pillW + tripleW) / 2
 
-        return Button {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                activeToolDetail = id
-            }
-        } label: {
-            Group {
-                if isTall {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            if let kind = id.providerKind {
-                                DualQuotaRing(kind: kind, innerPercent: m.inner, outerPercent: m.outer, size: 50)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        Spacer(minLength: 0)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(id.displayName)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(m.subtitle)
-                                .font(.system(size: 11, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(m.alert ? Color.orange : Color.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(12)
-                } else if isWide {
-                    HStack(spacing: 8) {
-                        if let kind = id.providerKind {
-                            DualQuotaRing(kind: kind, innerPercent: m.inner, outerPercent: m.outer, size: 44)
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(id.displayName)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(m.subtitle)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(m.alert ? Color.orange : Color.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 9)
-                    .padding(.trailing, 10)
-                } else {
-                    ZStack {
+        return Group {
+            if isTall {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
                         if let kind = id.providerKind {
                             DualQuotaRing(kind: kind, innerPercent: m.inner, outerPercent: m.outer, size: 50)
                         }
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(id.displayName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(m.subtitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(m.alert ? Color.orange : ControlCenterInk.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(12)
+            } else if isLong, let kind = id.providerKind {
+                if id == .antigravity {
+                    QuotaRingsTileContent(
+                        kind: kind,
+                        groups: agyGroupQuotas,
+                        compact: dims.width < (tripleW + gridW) / 2
+                    )
+                } else {
+                    let quotas = barQuotas(for: id)
+                    QuotaBarsTileContent(
+                        kind: kind,
+                        name: id.displayName,
+                        quotas: quotas,
+                        note: barNote(for: id, quotas: quotas, subtitle: m.subtitle)
+                    )
+                }
+            } else if isWide {
+                HStack(spacing: 8) {
+                    if let kind = id.providerKind {
+                        DualQuotaRing(kind: kind, innerPercent: m.inner, outerPercent: m.outer, size: 44)
+                    }
+                    // One value per line: "5h 8% · 1w 14%" does not fit next to the ring.
+                    let lines = m.subtitle.components(separatedBy: " · ")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(id.displayName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        ForEach(Array(lines.prefix(2).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(Self.isAlertText(line) ? Color.orange : ControlCenterInk.secondary)
+                                .lineLimit(lines.count == 1 ? 2 : 1)
+                        }
+                    }
+                    .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 9)
+                .padding(.trailing, 10)
+            } else {
+                ZStack {
+                    if let kind = id.providerKind {
+                        DualQuotaRing(kind: kind, innerPercent: m.inner, outerPercent: m.outer, size: 50)
                     }
                 }
             }
-            .frame(width: dims.width, height: dims.height)
-            .contentShape(shape)
         }
-        .buttonStyle(.plain)
-        .help("\(id.displayName) · \(m.subtitle)")
-        .modifier(ControlCenterGlassModifier(shape: shape, highlighted: m.alert))
-        .matchedGeometryEffect(id: "cc_tile_\(id.rawValue)", in: morphNS)
+        .frame(width: dims.width, height: dims.height)
+    }
+
+    /// Glass-free copy of an origin element, drawn inside the morphing surface.
+    @ViewBuilder
+    private func originLabel(_ origin: PanelOrigin) -> some View {
+        switch origin {
+        case .tool(let id): aiTileLabel(store.item(for: id))
+        case .activity:
+            if (expansion?.originRect.width ?? 0) > pillW + gap { activityWideLabel } else { activitySquareLabel }
+        case .quickHistory: quickCircleLabel(icon: "clock.arrow.circlepath", label: "Lịch sử")
+        case .quickSettings: quickCircleLabel(icon: "gearshape", label: "Cài đặt")
+        case .header: topAppInfoContent
+        }
+    }
+
+    private func originRadius(_ expansion: PanelExpansion) -> CGFloat {
+        if expansion.origin == .header { return 24 }
+        return expansion.originRect.height > 100 ? 26 : expansion.originRect.height / 2
+    }
+
+    private func originIsHighlighted(_ origin: PanelOrigin) -> Bool {
+        guard case .tool(let id) = origin else { return false }
+        return quotaMetrics(for: id).alert
     }
 
     private struct ActivitySummaryData {
@@ -1285,150 +1947,157 @@ struct ControlCenterRootView: View {
     }
 
     private var activitySquareTile: some View {
-        let sum = computeActivitySummary()
-        let maxCount = max(1, sum.dailyCounts.map(\.count).max() ?? 1)
-        return Button {
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                showFullSheet = .history
-            }
+        Button {
+            openPanel(.history, from: .activity)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                // Header: Live dot + Title + Today count pill
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(ingestServer.isListening ? Color.green : Color.orange)
-                        .frame(width: 6, height: 6)
-                    Text("Hoạt động")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 2)
-                    Text("\(sum.todayCount) lượt")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                }
-
-                // Latest prompt card (balanced middle, no empty gap)
-                VStack(alignment: .leading, spacing: 3) {
-                    if let ev = sum.latest {
-                        HStack(spacing: 4) {
-                            if let k = providerKind(for: ev.provider) {
-                                ProviderLogo(kind: k, size: 12)
-                            }
-                            Text(ev.provider)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : "\(fmt2(ev.newPercent))%")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : Color.secondary)
-                            Text("· \(relativeTimeShort(ev.timestamp))")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.tertiary)
-                        }
-                        Text(ev.conversationTitle?.isEmpty == false ? ev.conversationTitle! : ev.model)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text("Chưa có hoạt động")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(sum.topProviderLine)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-
-                // Real 7-day sparkline with weekday initials
-                HStack(alignment: .bottom, spacing: 4) {
-                    ForEach(Array(sum.dailyCounts.enumerated()), id: \.offset) { idx, day in
-                        let isToday = (idx == sum.dailyCounts.count - 1)
-                        let ratio = CGFloat(day.count) / CGFloat(maxCount)
-                        let barH = day.count == 0 ? 3.5 : max(6, ratio * 22)
-                        VStack(spacing: 2) {
-                            Capsule()
-                                .fill(isToday ? Color.accentColor : Color.primary.opacity(day.count > 0 ? 0.30 : 0.12))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: barH)
-                            Text(day.label)
-                                .font(.system(size: 7.5, weight: isToday ? .bold : .regular))
-                                .foregroundStyle(isToday ? Color.primary : Color.secondary)
-                        }
-                    }
-                }
-                .frame(height: 33, alignment: .bottom)
-            }
-            .padding(11)
-            .frame(width: pillW, height: pillW)
-            .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            activitySquareLabel
         }
         .buttonStyle(.plain)
         .modifier(ControlCenterGlassModifier(shape: RoundedRectangle(cornerRadius: 26, style: .continuous), highlighted: false))
     }
 
-    private var activityWideTile: some View {
+    private var activitySquareLabel: some View {
         let sum = computeActivitySummary()
-        return Button {
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                showFullSheet = .history
-            }
-        } label: {
-            HStack(spacing: 10) {
-                if let ev = sum.latest, let k = providerKind(for: ev.provider) {
-                    ProviderLogo(kind: k, size: 22)
-                } else {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(sum.latest?.conversationTitle ?? "Hoạt động gần nhất")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Text("\(sum.todayCount) lượt hôm nay · \(sum.topProviderLine)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
+        let maxCount = max(1, sum.dailyCounts.map(\.count).max() ?? 1)
+        return VStack(alignment: .leading, spacing: 6) {
+            // Header: Live dot + Title + Today count pill
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(ingestServer.isListening ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text("Hoạt động")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text("\(sum.todayCount) lượt")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.22), in: Capsule())
             }
-            .padding(.horizontal, 14)
-            .frame(width: gridW, height: cell)
+
+            // Latest prompt card (balanced middle, no empty gap)
+            VStack(alignment: .leading, spacing: 3) {
+                if let ev = sum.latest {
+                    HStack(spacing: 4) {
+                        // The logo names the provider; its name does not fit next to the time and the change.
+                        if let k = providerKind(for: ev.provider) {
+                            ProviderLogo(kind: k, size: 12)
+                                .accessibilityLabel(ev.provider)
+                        }
+                        Text(relativeTimeShort(ev.timestamp))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 2)
+                        Text(ev.deltaPercent != 0 ? Self.shortPercent(ev.deltaPercent, signed: true) : Self.shortPercent(ev.newPercent, signed: false))
+                            .font(.system(size: 9.5, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
+                    }
+                    .lineLimit(1)
+                    Text(ev.conversationTitle?.isEmpty == false ? ev.conversationTitle! : ev.model)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Chưa có hoạt động")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(sum.topProviderLine)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+
+            // Real 7-day sparkline with weekday initials
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(Array(sum.dailyCounts.enumerated()), id: \.offset) { idx, day in
+                    let isToday = (idx == sum.dailyCounts.count - 1)
+                    let ratio = CGFloat(day.count) / CGFloat(maxCount)
+                    let barH = day.count == 0 ? 3.5 : max(6, ratio * 22)
+                    VStack(spacing: 2) {
+                        Capsule()
+                            .fill(isToday ? Color.white : Color.white.opacity(day.count > 0 ? 0.45 : 0.22))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: barH)
+                        Text(day.label)
+                            .font(.system(size: 7.5, weight: isToday ? .bold : .regular))
+                            .foregroundStyle(isToday ? Color.primary : ControlCenterInk.secondary)
+                    }
+                }
+            }
+            .frame(height: 33, alignment: .bottom)
+        }
+        .padding(11)
+        .frame(width: pillW, height: pillW)
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+    }
+
+    private var activityWideTile: some View {
+        Button {
+            openPanel(.history, from: .activity)
+        } label: {
+            activityWideLabel
         }
         .buttonStyle(.plain)
         .modifier(ControlCenterGlassModifier(shape: Capsule(), highlighted: false))
     }
 
-    private func quickCircleButton(icon: String, label: String, spinAngle: Double = 0, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .rotationEffect(.degrees(spinAngle))
-                Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
+    private var activityWideLabel: some View {
+        let sum = computeActivitySummary()
+        return HStack(spacing: 10) {
+            if let ev = sum.latest, let k = providerKind(for: ev.provider) {
+                ProviderLogo(kind: k, size: 22)
+            } else {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(sum.latest?.conversationTitle ?? "Hoạt động gần nhất")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text("\(sum.todayCount) lượt hôm nay · \(sum.topProviderLine)")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(width: cell, height: cell)
-            .contentShape(Circle())
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .frame(width: gridW, height: cell)
+    }
+
+    private func quickCircleButton(icon: String, label: String, spinAngle: Double = 0, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            quickCircleLabel(icon: icon, label: label, spinAngle: spinAngle)
         }
         .buttonStyle(.plain)
         .modifier(ControlCenterGlassModifier(shape: Circle(), highlighted: false))
+    }
+
+    private func quickCircleLabel(icon: String, label: String, spinAngle: Double = 0) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .rotationEffect(.degrees(spinAngle))
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: cell, height: cell)
+        .contentShape(Circle())
     }
 
     // MARK: - Dedicated Borderless Tool Detail Floating Panel
@@ -1439,9 +2108,7 @@ struct ControlCenterRootView: View {
             // Header
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                        activeToolDetail = nil
-                    }
+                    closePanel()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .bold))
@@ -1468,7 +2135,7 @@ struct ControlCenterRootView: View {
                 .buttonStyle(.plain)
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
+            PanelScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     // 1. Account Droplist (if multi-account) + Grouped Quota Cards
                     toolQuotaSection(for: id)
@@ -1482,8 +2149,7 @@ struct ControlCenterRootView: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: 540, alignment: .top)
-        .modifier(ControlCenterGlassModifier(shape: RoundedRectangle(cornerRadius: 24, style: .continuous), highlighted: false))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private static func formatResetDate(_ date: Date?) -> String {
@@ -1550,7 +2216,7 @@ struct ControlCenterRootView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
@@ -1854,14 +2520,13 @@ struct ControlCenterRootView: View {
                     .foregroundStyle(.primary)
                 Spacer()
                 Button("Xem tất cả") {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        activeToolDetail = nil
-                        showFullSheet = .history
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        expansion?.content = .history
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.white)
             }
 
             if recent.isEmpty {
@@ -1881,7 +2546,7 @@ struct ControlCenterRootView: View {
                             Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : Self.compactPercentText(ev.newPercent))
                                 .font(.system(size: 11, weight: .semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : Color.secondary)
+                                .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
                         }
                         if let p = ev.promptContent, !p.isEmpty {
                             Text(p)
@@ -1895,7 +2560,7 @@ struct ControlCenterRootView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
         }
@@ -2038,9 +2703,7 @@ struct ControlCenterRootView: View {
             // Unified Control Center Header
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                        showFullSheet = nil
-                    }
+                    closePanel()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .bold))
@@ -2093,7 +2756,7 @@ struct ControlCenterRootView: View {
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(
-                                    active ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.07),
+                                    active ? Color.white.opacity(0.26) : Color.primary.opacity(0.07),
                                     in: Capsule()
                                 )
                         }
@@ -2131,7 +2794,7 @@ struct ControlCenterRootView: View {
                     .foregroundStyle(.green)
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
+            PanelScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if filteredEvents.isEmpty {
                         Text("Chưa có dữ liệu lịch sử phù hợp.")
@@ -2151,7 +2814,7 @@ struct ControlCenterRootView: View {
                                     Spacer()
                                     Text(ev.deltaPercent != 0 ? "\(fmtDelta2(ev.deltaPercent))%" : "\(fmt2(ev.newPercent))%")
                                         .font(.caption2.monospacedDigit().weight(.semibold))
-                                        .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : Color.secondary)
+                                        .foregroundStyle(ev.deltaPercent > 0 ? Color.orange : ControlCenterInk.secondary)
                                 }
                                 if let p = ev.promptContent, !p.isEmpty {
                                     Text(p)
@@ -2170,15 +2833,14 @@ struct ControlCenterRootView: View {
                             }
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                     }
                 }
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: 540, alignment: .top)
-        .modifier(ControlCenterGlassModifier(shape: RoundedRectangle(cornerRadius: 24, style: .continuous), highlighted: false))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: - Unified Control Center Settings Panel (Same Liquid Glass Style)
@@ -2188,9 +2850,7 @@ struct ControlCenterRootView: View {
             // Unified Control Center Header
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                        showFullSheet = nil
-                    }
+                    closePanel()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .bold))
@@ -2212,7 +2872,7 @@ struct ControlCenterRootView: View {
                     .background(Color.primary.opacity(0.08), in: Capsule())
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
+            PanelScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     // 1. Notifications
                     VStack(alignment: .leading, spacing: 6) {
@@ -2224,7 +2884,7 @@ struct ControlCenterRootView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     // 2. Updates & Extension
                     VStack(alignment: .leading, spacing: 8) {
@@ -2273,7 +2933,7 @@ struct ControlCenterRootView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     // 3. Google Drive Multi-Device Sync
                     VStack(alignment: .leading, spacing: 8) {
@@ -2354,7 +3014,7 @@ struct ControlCenterRootView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     // 4. Local DB & Quit
                     HStack(spacing: 8) {
@@ -2374,8 +3034,7 @@ struct ControlCenterRootView: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: 540, alignment: .top)
-        .modifier(ControlCenterGlassModifier(shape: RoundedRectangle(cornerRadius: 24, style: .continuous), highlighted: false))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             deviceNameInput = db.localDeviceName
             syncClientIdInput = syncService.clientId

@@ -6,82 +6,38 @@
   <style>
     :root {
       color-scheme: light dark;
-      --canvas: #f2f4f8;
-      --mesh-1: rgba(56, 189, 248, 0.22);
-      --mesh-2: rgba(16, 185, 129, 0.18);
-      --mesh-3: rgba(139, 92, 246, 0.14);
-
-      --glass: rgba(255, 255, 255, 0.72);
-      --glass-hover: rgba(255, 255, 255, 0.90);
-      --glass-strong: rgba(255, 255, 255, 0.84);
-      --glass-inset: rgba(15, 23, 42, 0.04);
-      --glass-border: rgba(255, 255, 255, 0.92);
-      --glass-stroke: rgba(15, 23, 42, 0.07);
-      --shadow-card: 0 8px 24px -6px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
-      --shadow-pill: 0 2px 8px rgba(15, 23, 42, 0.06);
-
-      --ink-1: #0f172a;
-      --ink-2: #475569;
-      --ink-3: #64748b;
-      --divider: rgba(15, 23, 42, 0.07);
-      --track: rgba(15, 23, 42, 0.08);
-      --ring-outer-track: rgba(15, 23, 42, 0.10);
-      --ring-inner-track: rgba(15, 23, 42, 0.065);
-
-      --ok: #16a34a;
-      --ok-bg: rgba(22, 163, 74, 0.11);
-      --amber: #d97706;
-      --amber-bg: rgba(217, 119, 6, 0.12);
-      --red: #dc2626;
-      --red-bg: rgba(220, 38, 38, 0.10);
-      --accent: #0284c7;
-      --accent-bg: rgba(2, 132, 199, 0.10);
-
-      --btn-bg: rgba(255, 255, 255, 0.75);
-      --btn-hover: rgba(255, 255, 255, 0.96);
-      --btn-border: rgba(15, 23, 42, 0.10);
+      --bg: #ffffff;
+      --ink: #1d1d1f;
+      --ink-2: #63666d;
+      --line: #e6e7ea;
+      --track: #d5d7dc;
+      --accent: #0a6fdb;
+      --btn: #0a6fdb;
+      --btn-hover: #085fbd;
+      --ok: #1f8a4c;
+      --warn: #ea8a12;
+      --err: #dc3a40;
+      --err-text: #c9252d;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
-        --canvas: #0b0e16;
-        --mesh-1: rgba(56, 189, 248, 0.22);
-        --mesh-2: rgba(16, 185, 129, 0.18);
-        --mesh-3: rgba(129, 140, 248, 0.18);
-
-        --glass: rgba(28, 33, 48, 0.62);
-        --glass-hover: rgba(39, 46, 66, 0.78);
-        --glass-strong: rgba(34, 40, 58, 0.78);
-        --glass-inset: rgba(255, 255, 255, 0.05);
-        --glass-border: rgba(255, 255, 255, 0.13);
-        --glass-stroke: rgba(0, 0, 0, 0.45);
-        --shadow-card: 0 12px 28px -8px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-        --shadow-pill: 0 2px 10px rgba(0, 0, 0, 0.35);
-
-        --ink-1: #f8fafc;
-        --ink-2: #cbd5e1;
-        --ink-3: #8b9bb4;
-        --divider: rgba(255, 255, 255, 0.08);
-        --track: rgba(255, 255, 255, 0.10);
-        --ring-outer-track: rgba(255, 255, 255, 0.13);
-        --ring-inner-track: rgba(255, 255, 255, 0.08);
-
-        --ok: #4ade80;
-        --ok-bg: rgba(74, 222, 128, 0.14);
-        --amber: #fbbf24;
-        --amber-bg: rgba(251, 191, 36, 0.14);
-        --red: #f87171;
-        --red-bg: rgba(248, 113, 113, 0.15);
-        --accent: #38bdf8;
-        --accent-bg: rgba(56, 189, 248, 0.15);
-
-        --btn-bg: rgba(255, 255, 255, 0.08);
-        --btn-hover: rgba(255, 255, 255, 0.15);
-        --btn-border: rgba(255, 255, 255, 0.12);
+        --bg: #2a2a2d;
+        --ink: #f5f5f7;
+        --ink-2: #a5a7ad;
+        --line: #3f3f44;
+        --track: #55555b;
+        --accent: #4a9eff;
+        --btn-hover: #2280e6;
+        --ok: #4cc77c;
+        --warn: #f59e2e;
+        --err: #f0555b;
+        --err-text: #ff8085;
       }
 
-      .icon-template {
-        filter: invert(1) brightness(1.12);
+      /* Logo đơn sắc màu đen cần đảo màu trên nền tối */
+      .icon-mono {
+        filter: invert(1);
       }
     }
 
@@ -90,969 +46,191 @@
     }
 
     body {
-      width: 360px;
+      width: 300px;
       margin: 0;
-      padding: 14px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-      font-size: 12px;
-      line-height: 1.35;
-      color: var(--ink-1);
-      background:
-        radial-gradient(220px 180px at 8% -6%, var(--mesh-1), transparent 70%),
-        radial-gradient(200px 170px at 96% 12%, var(--mesh-2), transparent 72%),
-        radial-gradient(240px 180px at 50% 105%, var(--mesh-3), transparent 72%),
-        var(--canvas);
+      font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
       -webkit-font-smoothing: antialiased;
       user-select: none;
     }
 
-    button, select {
-      font-family: inherit;
+    [hidden] {
+      display: none !important;
     }
 
+    .status {
+      display: flex;
+      gap: 10px;
+      padding: 16px 16px 14px;
+    }
+
+    .status-dot {
+      flex: none;
+      width: 9px;
+      height: 9px;
+      margin-top: 6px;
+      border-radius: 50%;
+      background: var(--track);
+    }
+
+    .status[data-state="ok"] .status-dot { background: var(--ok); }
+    .status[data-state="warn"] .status-dot { background: var(--warn); }
+    .status[data-state="err"] .status-dot { background: var(--err); }
+
+    h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .status p {
+      margin: 1px 0 0;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .sources {
+      padding: 8px 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    ul {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 30px;
+    }
+
+    li img {
+      width: 18px;
+      height: 18px;
+      object-fit: contain;
+    }
+
+    li span {
+      flex: 1;
+    }
+
+    time {
+      font-size: 12px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    time.failed {
+      color: var(--err-text);
+    }
+
+    .unseen {
+      margin: 5px 0;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      border-top: 1px solid var(--line);
+      cursor: pointer;
+    }
+
+    .option input {
+      appearance: none;
+      position: relative;
+      flex: none;
+      width: 36px;
+      height: 22px;
+      margin: 0;
+      border-radius: 11px;
+      background: var(--track);
+      cursor: pointer;
+    }
+
+    .option input::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #ffffff;
+      transition: left 0.15s;
+    }
+
+    .option input:checked { background: var(--accent); }
+    .option input:checked::after { left: 16px; }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 16px 16px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    button {
+      height: 32px;
+      padding: 0 14px;
+      border: 0;
+      border-radius: 7px;
+      background: var(--btn);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    button:hover { background: var(--btn-hover); }
+    button:disabled { opacity: 0.6; cursor: default; }
+
     button:focus-visible,
-    select:focus-visible {
+    input:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
 
-    /* ── Top Navigation Bar ── */
-    .topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-
-    .brand-logo {
-      width: 24px;
-      height: 24px;
-      flex-shrink: 0;
-      display: grid;
-      place-items: center;
-    }
-
-    .brand-title {
-      font-size: 14px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--ink-1);
-    }
-
-    .brand-ver {
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--ink-3);
-      font-variant-numeric: tabular-nums;
-      margin-left: 1px;
-    }
-
-    .topbar-right {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-
-    .conn-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      height: 26px;
-      padding: 0 10px;
-      border-radius: 999px;
-      background: var(--glass);
-      border: 1px solid var(--glass-border);
-      box-shadow: var(--shadow-pill), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(20px);
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--ink-2);
-      white-space: nowrap;
-    }
-
-    .conn-pill.ok {
-      color: var(--ok);
-      background: var(--ok-bg);
-      border-color: rgba(34, 197, 94, 0.25);
-    }
-
-    .conn-pill.err {
-      color: var(--red);
-      background: var(--red-bg);
-      border-color: rgba(239, 68, 68, 0.24);
-    }
-
-    .conn-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-      flex-shrink: 0;
-    }
-
-    .conn-pill.ok .conn-dot {
-      box-shadow: 0 0 0 3px var(--ok-bg);
-    }
-
-    .circle-icon-btn {
-      width: 26px;
-      height: 26px;
-      border-radius: 50%;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-pill), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(20px);
-      color: var(--ink-2);
-      display: grid;
-      place-items: center;
-      cursor: pointer;
-      padding: 0;
-      transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
-    }
-
-    .circle-icon-btn:hover {
-      background: var(--glass-hover);
-      color: var(--ink-1);
-    }
-
-    .circle-icon-btn:active {
-      transform: scale(0.94);
-    }
-
-    .circle-icon-btn.spinning svg {
-      animation: spin 0.75s linear infinite;
-    }
-
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-
-    /* ── Reload Banner ── */
-    .reload-banner {
-      display: none;
-      background: var(--amber-bg);
-      border: 1px solid rgba(217, 119, 6, 0.32);
-      border-radius: 16px;
-      padding: 10px 12px;
-      margin-bottom: 10px;
-      font-size: 11.5px;
-      line-height: 1.4;
-      backdrop-filter: blur(18px);
-    }
-
-    .reload-banner-text {
-      color: var(--ink-1);
-      margin-bottom: 7px;
-    }
-
-    .btn-reload {
-      width: 100%;
-      border: none;
-      border-radius: 10px;
-      background: var(--amber);
-      color: #ffffff;
-      font-size: 11.5px;
-      font-weight: 600;
-      padding: 6px 10px;
-      cursor: pointer;
-    }
-
-    /* ── Views ── */
-    .view[hidden] {
-      display: none;
-    }
-
-    .view {
-      animation: fadeIn 0.16s ease-out;
-    }
-
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(3px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    /* ── Section Labels ── */
-    .sec-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 4px;
-      margin: 0 0 7px;
-    }
-
-    .sec-label {
-      font-size: 10.5px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: var(--ink-3);
-    }
-
-    .sec-hint {
-      font-size: 10.5px;
-      color: var(--ink-3);
-      font-variant-numeric: tabular-nums;
-    }
-
-    /* ── Primary 2x2 Control Center Bento Grid ── */
-    .bento-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 9px;
-      margin-bottom: 12px;
-    }
-
-    .bento-tile {
-      position: relative;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      width: 100%;
-      min-height: 68px;
-      padding: 10px 11px;
-      border-radius: 20px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-card), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(24px);
-      text-align: left;
-      color: var(--ink-1);
-      cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
-    }
-
-    .bento-tile:hover {
-      background: var(--glass-hover);
-    }
-
-    .bento-tile:active {
-      transform: scale(0.985);
-    }
-
-    .bento-tile.warn {
-      border-color: rgba(217, 119, 6, 0.55);
-    }
-
-    .bento-tile.crit {
-      border-color: rgba(220, 38, 38, 0.60);
-    }
-
-    .tile-chevron {
-      position: absolute;
-      top: 9px;
-      right: 10px;
-      color: var(--ink-3);
-      opacity: 0.65;
-      font-size: 12px;
-      line-height: 1;
-    }
-
-    .ring-box {
-      position: relative;
-      width: 44px;
-      height: 44px;
-      flex-shrink: 0;
-      display: grid;
-      place-items: center;
-    }
-
-    .ring-box.lg {
-      width: 60px;
-      height: 60px;
-    }
-
-    .ring-svg {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      transform: rotate(-90deg);
-    }
-
-    .ring-svg circle {
-      transition: stroke-dashoffset 0.35s ease;
-    }
-
-    .ring-logo {
-      width: 18px;
-      height: 18px;
-      object-fit: contain;
-      position: relative;
-      z-index: 1;
-      border-radius: 4px;
-    }
-
-    .ring-box.lg .ring-logo {
-      width: 24px;
-      height: 24px;
-    }
-
-    .tile-body {
-      min-width: 0;
-      flex: 1;
-    }
-
-    .tile-head {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-    }
-
-    .tile-name {
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: var(--ink-1);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .open-dot {
-      width: 5.5px;
-      height: 5.5px;
-      border-radius: 50%;
-      background: var(--ok);
-      flex-shrink: 0;
-    }
-
-    .tile-stat {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-      font-variant-numeric: tabular-nums;
-      color: var(--ink-1);
-      margin-top: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .tile-stat.muted {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--ink-2);
-    }
-
-    .tile-sub {
-      font-size: 10.5px;
-      color: var(--ink-3);
-      font-variant-numeric: tabular-nums;
-      margin-top: 1px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    /* ── Unified Glass Dock for 5 Web AI Providers ── */
-    .web-dock {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 2px;
-      padding: 8px 6px;
-      border-radius: 20px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-card), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(24px);
-      margin-bottom: 12px;
-    }
-
-    .dock-item {
-      position: relative;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 5px;
-      padding: 6px 2px 5px;
-      border: none;
-      border-radius: 14px;
-      background: transparent;
-      color: var(--ink-1);
-      cursor: pointer;
-      transition: background 0.14s ease, transform 0.12s ease;
-    }
-
-    .dock-item:hover {
-      background: var(--glass-inset);
-    }
-
-    .dock-item:active {
-      transform: scale(0.95);
-    }
-
-    .dock-icon-wrap {
-      position: relative;
-      width: 34px;
-      height: 34px;
-      border-radius: 12px;
-      background: var(--glass-strong);
-      border: 1px solid var(--glass-border);
-      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
-      display: grid;
-      place-items: center;
-    }
-
-    .dock-item.is-open .dock-icon-wrap {
-      border-color: rgba(34, 197, 94, 0.45);
-    }
-
-    .dock-item.is-limit .dock-icon-wrap {
-      border-color: rgba(239, 68, 68, 0.65);
-    }
-
-    .dock-icon {
-      width: 18px;
-      height: 18px;
-      object-fit: contain;
-      border-radius: 4px;
-    }
-
-    .dock-badge {
-      position: absolute;
-      top: -4px;
-      right: -4px;
-      min-width: 15px;
-      height: 15px;
-      padding: 0 4px;
-      border-radius: 999px;
-      background: var(--accent);
-      color: #ffffff;
-      font-size: 9px;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      display: grid;
-      place-items: center;
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
-    }
-
-    .dock-badge.limit {
-      background: var(--red);
-    }
-
-    .dock-live-dot {
-      position: absolute;
-      bottom: -2px;
-      right: -2px;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--ok);
-      border: 1.5px solid var(--canvas);
-    }
-
-    .dock-name {
-      font-size: 10px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-      color: var(--ink-2);
-      white-space: nowrap;
-      line-height: 1.1;
-    }
-
-    /* ── Activity Footer Glass Card ── */
-    .activity-card {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 12px;
-      border-radius: 18px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-card), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(24px);
-    }
-
-    .activity-icon-box {
-      width: 30px;
-      height: 30px;
-      border-radius: 10px;
-      background: var(--glass-inset);
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
-    }
-
-    .activity-icon {
-      width: 16px;
-      height: 16px;
-      object-fit: contain;
-    }
-
-    .activity-text {
-      min-width: 0;
-      flex: 1;
-    }
-
-    .activity-title {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--ink-1);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .activity-sub {
-      font-size: 10.5px;
-      color: var(--ink-3);
-      margin-top: 1px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    /* ── Gemini Detail View (Drill-down Sheet) ── */
-    .detail-nav {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 10px;
-    }
-
-    .back-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      height: 28px;
-      padding: 0 10px 0 7px;
-      border-radius: 999px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-pill), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(20px);
-      color: var(--ink-1);
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-
-    .back-btn:hover {
-      background: var(--glass-hover);
-    }
-
-    .link-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      height: 28px;
-      padding: 0 11px;
-      border-radius: 999px;
-      border: none;
-      background: var(--accent-bg);
-      color: var(--accent);
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-
-    .link-pill:hover {
-      filter: brightness(1.06);
-    }
-
-    .glass-panel {
-      border-radius: 20px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass);
-      box-shadow: var(--shadow-card), 0 0 0 0.5px var(--glass-stroke);
-      backdrop-filter: blur(24px);
-      padding: 12px 13px;
-      margin-bottom: 10px;
-    }
-
-    .detail-hero {
-      display: flex;
-      align-items: center;
-      gap: 13px;
-      padding-bottom: 11px;
-      margin-bottom: 11px;
-      border-bottom: 1px solid var(--divider);
-    }
-
-    .detail-hero-info {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .detail-title {
-      font-size: 13.5px;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-      color: var(--ink-1);
-      margin-bottom: 5px;
-    }
-
-    .acct-select {
-      width: 100%;
-      font-size: 11.5px;
-      font-weight: 500;
-      padding: 5px 8px;
-      border-radius: 10px;
-      border: 1px solid var(--btn-border);
-      background: var(--glass-inset);
-      color: var(--ink-1);
-    }
-
-    .metric {
-      margin-bottom: 11px;
-    }
-
-    .metric:last-of-type {
-      margin-bottom: 0;
-    }
-
-    .metric-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 5px;
-    }
-
-    .metric-label {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--ink-1);
-    }
-
-    .metric-right {
-      display: inline-flex;
-      align-items: baseline;
-      gap: 5px;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .metric-val {
-      font-size: 12.5px;
-      font-weight: 700;
-    }
-
-    .metric-cnt {
-      font-size: 10.5px;
-      color: var(--ink-3);
-    }
-
-    .bar-bg {
-      height: 6px;
-      border-radius: 999px;
-      background: var(--track);
-      overflow: hidden;
-    }
-
-    .bar-fill {
-      height: 100%;
-      width: 0%;
-      border-radius: 999px;
-      transition: width 0.3s ease;
-    }
-
-    .lvl-green { background: #16a34a; }
-    .lvl-amber { background: #d97706; }
-    .lvl-red { background: #dc2626; }
-    .text-green { color: var(--ok); }
-    .text-amber { color: var(--amber); }
-    .text-red { color: var(--red); }
-
-    .metric-sub {
-      margin-top: 4px;
-      font-size: 10.5px;
-      color: var(--ink-3);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .limit-warn {
-      display: none;
-      margin-top: 10px;
-      padding: 8px 10px;
-      border-radius: 12px;
-      background: var(--red-bg);
-      border: 1px solid rgba(220, 38, 38, 0.28);
-      color: var(--red);
-      font-size: 11px;
-      font-weight: 500;
-    }
-
-    /* ── Toggle & Actions ── */
-    .setting-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .setting-label {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--ink-1);
-    }
-
-    .setting-sub {
-      font-size: 10.5px;
-      color: var(--ink-3);
-      margin-top: 1px;
-    }
-
-    .switch {
-      position: relative;
-      display: inline-block;
-      width: 38px;
-      height: 22px;
-      flex-shrink: 0;
-    }
-
-    .switch input {
-      opacity: 0;
-      width: 0;
-      height: 0;
-    }
-
-    .slider {
-      position: absolute;
-      inset: 0;
-      border-radius: 999px;
-      background: var(--track);
-      cursor: pointer;
-      transition: background 0.2s ease;
-    }
-
-    .slider::before {
-      content: "";
-      position: absolute;
-      width: 16px;
-      height: 16px;
-      left: 3px;
-      top: 3px;
-      border-radius: 50%;
-      background: #ffffff;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
-      transition: transform 0.2s ease;
-    }
-
-    input:checked + .slider {
-      background: #10b981;
-    }
-
-    input:checked + .slider::before {
-      transform: translateX(16px);
-    }
-
-    .action-row {
-      display: flex;
-      gap: 8px;
-      margin-top: 11px;
-      padding-top: 11px;
-      border-top: 1px solid var(--divider);
-    }
-
-    .btn {
-      flex: 1;
-      height: 32px;
-      border-radius: 11px;
-      border: 1px solid var(--btn-border);
-      background: var(--btn-bg);
-      color: var(--ink-1);
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.14s ease, transform 0.1s ease;
-    }
-
-    .btn:hover {
-      background: var(--btn-hover);
-    }
-
-    .btn:active {
-      transform: scale(0.98);
-    }
-
-    .btn-primary {
-      border-color: transparent;
-      background: linear-gradient(135deg, #0ea5e9, #10b981);
-      color: #ffffff;
-    }
-
-    .btn-primary:hover {
-      background: linear-gradient(135deg, #0284c7, #059669);
-    }
-
-    .btn-danger {
-      flex: 0 0 auto;
-      padding: 0 14px;
-      border-color: rgba(220, 38, 38, 0.22);
-      background: var(--red-bg);
-      color: var(--red);
-    }
-
-    .toast-bar {
-      text-align: center;
-      font-size: 10.5px;
-      color: var(--ink-3);
-      margin-top: 8px;
-      min-height: 14px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    @media (prefers-reduced-motion: reduce) {
+      .option input::after { transition: none; }
     }
   </style>
 </head>
 <body>
-  <!-- Header -->
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-logo" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-          <defs>
-            <linearGradient id="ufOuter" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#38bdf8" />
-              <stop offset="100%" stop-color="#10b981" />
-            </linearGradient>
-            <linearGradient id="ufInner" x1="5" y1="5" x2="19" y2="19" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#818cf8" />
-              <stop offset="100%" stop-color="#38bdf8" />
-            </linearGradient>
-          </defs>
-          <circle cx="12" cy="12" r="9.5" stroke="url(#ufOuter)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="46 16" transform="rotate(-90 12 12)" />
-          <circle cx="12" cy="12" r="5.5" stroke="url(#ufInner)" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="24 12" transform="rotate(-90 12 12)" />
-          <circle cx="12" cy="12" r="2" fill="url(#ufOuter)" />
-        </svg>
-      </div>
-      <span class="brand-title">Usage Follow</span>
-      <span id="versionBadge" class="brand-ver">2.8.0</span>
-    </div>
-
-    <div class="topbar-right">
-      <div id="connPill" class="conn-pill" title="Kết nối cục bộ tới ứng dụng Usage Follow (127.0.0.1:47821)">
-        <span class="conn-dot"></span>
-        <span id="connStatus">Kiểm tra...</span>
-      </div>
-      <button id="headerSyncBtn" type="button" class="circle-icon-btn" title="Đồng bộ ngay" aria-label="Đồng bộ ngay">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-          <path d="M3 3v5h5" />
-          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-          <path d="M16 16h5v5" />
-        </svg>
-      </button>
+  <header id="status" class="status" data-state="checking" aria-live="polite">
+    <span class="status-dot" aria-hidden="true"></span>
+    <div>
+      <h1 id="statusTitle">Đang kiểm tra</h1>
+      <p id="statusText">Đang tìm ứng dụng Usage Follow</p>
     </div>
   </header>
 
-  <!-- Reload Banner -->
-  <div id="reloadBanner" class="reload-banner">
-    <div id="reloadBannerText" class="reload-banner-text">
-      Đã có bản Extension mới. Bấm bên dưới để tải lại trong trình duyệt.
-    </div>
-    <button id="openExtensionsBtn" type="button" class="btn-reload">Mở chrome://extensions</button>
-  </div>
-
-  <!-- VIEW 1: Control Center Home -->
-  <main id="viewHome" class="view">
-    <div class="sec-row">
-      <span class="sec-label">AI chính</span>
-      <span id="openCountHint" class="sec-hint">5h trong · 7d ngoài</span>
-    </div>
-    <div id="primaryGrid" class="bento-grid"></div>
-
-    <div class="sec-row">
-      <span class="sec-label">AI Web mở rộng</span>
-      <span class="sec-hint">Bấm để mở hoặc chuyển tab</span>
-    </div>
-    <div id="webDock" class="web-dock"></div>
-
-    <div class="activity-card">
-      <div class="activity-icon-box">
-        <img id="activityIcon" class="activity-icon" src="icons/providers/gemini.png" alt="" />
-      </div>
-      <div class="activity-text">
-        <div id="activityTitle" class="activity-title">Sẵn sàng đồng bộ 9 AI Web</div>
-        <div id="activitySub" class="activity-sub">Mở trang AI bất kỳ để tự động gửi về Usage Follow</div>
-      </div>
-    </div>
-  </main>
-
-  <!-- VIEW 2: Gemini Web Detail Sheet -->
-  <section id="viewGemini" class="view" hidden>
-    <div class="detail-nav">
-      <button id="backHomeBtn" type="button" class="back-btn">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="m15 18-6-6 6-6" />
-        </svg>
-        <span>Tổng quan</span>
-      </button>
-      <button id="openUsageBtn" type="button" class="link-pill">Mở /usage ↗</button>
-    </div>
-
-    <div class="glass-panel">
-      <div class="detail-hero">
-        <div id="geminiHeroRing" class="ring-box lg"></div>
-        <div class="detail-hero-info">
-          <div class="detail-title">Gemini Web</div>
-          <select id="accountSelect" class="acct-select" aria-label="Chọn tài khoản Gemini"></select>
-        </div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-head">
-          <span class="metric-label">Phiên 5 giờ</span>
-          <span class="metric-right">
-            <span id="pct5h" class="metric-val text-green">--</span>
-            <span id="cnt5h" class="metric-cnt">(0 lượt)</span>
-          </span>
-        </div>
-        <div class="bar-bg">
-          <div id="bar5h" class="bar-fill lvl-green"></div>
-        </div>
-        <div id="reset5h" class="metric-sub">Chờ đồng bộ từ /usage</div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-head">
-          <span class="metric-label">Hạn mức 1 tuần</span>
-          <span class="metric-right">
-            <span id="pct7d" class="metric-val text-green">--</span>
-            <span id="cnt7d" class="metric-cnt">(0 lượt)</span>
-          </span>
-        </div>
-        <div class="bar-bg">
-          <div id="bar7d" class="bar-fill lvl-green"></div>
-        </div>
-        <div id="reset7d" class="metric-sub">Chờ đồng bộ từ /usage</div>
-      </div>
-
-      <div id="limitWarn" class="limit-warn"></div>
-    </div>
-
-    <div class="glass-panel">
-      <div class="setting-row">
-        <div>
-          <div class="setting-label">Widget nổi trên Gemini Web</div>
-          <div class="setting-sub">Hiển thị nhanh % 5h/7d ngay trong tab</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="showOverlay" checked />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="action-row">
-        <button id="syncBtn" type="button" class="btn btn-primary">Đồng bộ ngay</button>
-        <button id="resetBtn" type="button" class="btn btn-danger">Đặt lại</button>
-      </div>
-    </div>
+  <section class="sources" aria-label="Lần gửi gần nhất của từng AI">
+    <ul id="sourceList"></ul>
+    <p id="unseen" class="unseen" hidden></p>
   </section>
 
-  <div id="actionMsg" class="toast-bar">127.0.0.1:47821 · 9 AI Web</div>
+  <label class="option">
+    <span>Hiện % trên trang Gemini</span>
+    <input type="checkbox" id="showOverlay" checked />
+  </label>
 
-  <script src="usage_math.js"></script>
+  <div class="actions">
+    <button id="actionBtn" type="button">Đồng bộ ngay</button>
+    <span id="versionText"></span>
+  </div>
+
   <script src="popup.js"></script>
 </body>
 </html>
