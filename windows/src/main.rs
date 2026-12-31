@@ -11,13 +11,18 @@ mod db;
 mod desktop_import;
 mod diag_log;
 mod gemini_service;
+mod home_ui;
 mod ingest_server;
 mod notify;
 mod overview_stats;
 mod overview_ui;
+#[cfg(feature = "preview")]
+mod preview;
+mod quota_ring;
 mod storage;
 mod surface;
 mod sync_service;
+mod tile_grid;
 mod ui;
 mod updater;
 mod usage_service;

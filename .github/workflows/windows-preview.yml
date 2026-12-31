@@ -1,0 +1,71 @@
+name: Windows UI preview
+
+# Builds the redesigned Windows app for testing and takes screenshots of it. Publishes nothing.
+on:
+  push:
+    branches: ['feature/windows-redesign']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            windows/target
+          key: windows-preview-${{ hashFiles('windows/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: windows-preview-
+
+      - name: Check
+        run: cargo check --release --features preview 2>&1 | Tee-Object ../check.log; exit $LASTEXITCODE
+
+      - name: Unit tests
+        run: cargo test --release tile_grid; if ($LASTEXITCODE) { exit $LASTEXITCODE }; cargo test --release quota_ring; exit $LASTEXITCODE
+
+      - name: Build preview and release
+        run: |
+          New-Item -ItemType Directory -Force ../out, ../shots | Out-Null
+          cargo build --release --features preview
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/UsageFollow.exe ../shots/preview.exe
+          cargo build --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/UsageFollow.exe ../out/UsageFollow-thu.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageFollow-thu
+          path: out/UsageFollow-thu.exe
+
+      - name: Install Windows App Runtime
+        run: |
+          Invoke-WebRequest https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe -OutFile ../runtime.exe
+          Start-Process ../runtime.exe -ArgumentList '--quiet' -Wait
+          Get-AppxPackage *WindowsAppRuntime* | Select-Object Name, Version
+
+      - name: Screenshots
+        run: ./preview-shots.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: |
+            shots/*.png
+            shots/*.log

@@ -8,6 +8,10 @@ description = "Usage Follow v2.7 - Multi-Account AI Usage Monitor (Claude, Antig
 name = "UsageFollow"
 path = "src/main.rs"
 
+[features]
+# Sample data and a fixed page, for UI screenshots. Never enabled in releases.
+preview = []
+
 [dependencies]
 windows-reactor = "0.101"
 ureq = { version = "2", features = ["json"] }

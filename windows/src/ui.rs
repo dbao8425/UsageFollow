@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
-    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -34,7 +34,7 @@ extern "system" {
     fn GetDpiForWindow(hwnd: HWND) -> u32;
 }
 
-const POPUP_WIDTH_DIP: f64 = 480.0;
+const POPUP_WIDTH_DIP: f64 = POPUP_WIDTH;
 const POPUP_HEIGHT_DIP: f64 = 640.0;
 const POPUP_TITLE: &str = "Usage Follow";
 
@@ -113,7 +113,7 @@ fn find_own_popup_hwnd() -> Option<HWND> {
     }
 }
 
-fn apply_tray_popup_style(anchor: Option<(i32, i32)>) -> bool {
+fn apply_tray_popup_style(anchor: Option<(i32, i32)>, height_dip: f64) -> bool {
     let Some(hwnd) = find_own_popup_hwnd() else {
         return false;
     };
@@ -137,12 +137,7 @@ fn apply_tray_popup_style(anchor: Option<(i32, i32)>) -> bool {
             std::mem::size_of::<u32>() as u32,
         );
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as f64;
-        let scale = dpi / 96.0;
-        let w_px = (POPUP_WIDTH_DIP * scale).round() as i32;
-        let h_px = (POPUP_HEIGHT_DIP * scale).round() as i32;
-        let (x, y) = compute_popup_pos(anchor, w_px, h_px);
-
+        let (x, y, w_px, h_px) = popup_rect(hwnd, anchor, height_dip);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -155,6 +150,29 @@ fn apply_tray_popup_style(anchor: Option<(i32, i32)>) -> bool {
         SetForegroundWindow(hwnd);
     }
     true
+}
+
+/// Popup position and size in pixels; the height never exceeds the work area.
+unsafe fn popup_rect(
+    hwnd: HWND,
+    anchor: Option<(i32, i32)>,
+    height_dip: f64,
+) -> (i32, i32, i32, i32) {
+    let scale = GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
+    let work_area = get_work_area();
+    let width = (POPUP_WIDTH_DIP * scale).round() as i32;
+    let height = ((height_dip * scale).round() as i32).min(work_area.bottom - work_area.top - 24);
+    let (x, y) = compute_popup_pos(anchor, width, height);
+    (x, y, width, height)
+}
+
+fn resize_popup(anchor: Option<(i32, i32)>, height_dip: f64) {
+    if let Some(hwnd) = find_own_popup_hwnd() {
+        unsafe {
+            let (x, y, width, height) = popup_rect(hwnd, anchor, height_dip);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        }
+    }
 }
 
 fn foreground_is_other_process() -> bool {
@@ -177,10 +195,9 @@ use crate::desktop_import::import_session_key;
 use crate::gemini_service::{GeminiService, GeminiState};
 use crate::notify::NotificationService;
 use crate::overview_stats::{compute_overview_stats, OverviewStats};
-use crate::overview_ui::{
-    build_alert_banner, build_antigravity_card, build_chart_card, build_provider_grid,
-    build_recent_card, provider_logo_view, tab_item_button,
-};
+use crate::home_ui::{self, POPUP_WIDTH};
+use crate::overview_ui::provider_logo_view;
+use crate::tile_grid::{self, Tile, TileId, TileStyle};
 use crate::storage;
 use crate::sync_service::{RetentionPolicy, SyncService, SyncStateSnapshot};
 use crate::updater::{UpdateChannel, UpdaterService, UpdaterState, CURRENT_VERSION};
@@ -255,6 +272,8 @@ impl Application for UsageFollowApp {
 
     fn create(_input: &Self::Input, _context: &ApplicationContext<Self>) -> Self {
         // Start silently in the system tray; opens as a popup when the tray icon is clicked.
+        #[cfg(feature = "preview")]
+        _context.show_window("main");
         Self {
             refresh_seq: 0,
             import_seq: 0,
@@ -337,15 +356,50 @@ enum ActiveTab {
     Gemini,
     AiStudio,
     ChatGpt,
+    /// Tracked through the browser extension only.
+    Web(TileId),
     History,
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OverviewChartMode {
-    Bars,
-    Line,
+impl ActiveTab {
+    fn for_tile(id: TileId) -> Self {
+        match id {
+            TileId::Claude => ActiveTab::Claude,
+            TileId::Antigravity => ActiveTab::Antigravity,
+            TileId::Gemini => ActiveTab::Gemini,
+            TileId::AiStudio => ActiveTab::AiStudio,
+            TileId::ChatGpt => ActiveTab::ChatGpt,
+            TileId::Activity => ActiveTab::History,
+            web => ActiveTab::Web(web),
+        }
+    }
+
+    fn tile(self) -> Option<TileId> {
+        match self {
+            ActiveTab::Claude => Some(TileId::Claude),
+            ActiveTab::Antigravity => Some(TileId::Antigravity),
+            ActiveTab::Gemini => Some(TileId::Gemini),
+            ActiveTab::AiStudio => Some(TileId::AiStudio),
+            ActiveTab::ChatGpt => Some(TileId::ChatGpt),
+            ActiveTab::Web(id) => Some(id),
+            ActiveTab::Overview | ActiveTab::History | ActiveTab::Settings => None,
+        }
+    }
 }
+
+/// A tile being moved or resized. `base` is the layout from before, restored if the drag is lost.
+struct BoardDrag {
+    id: TileId,
+    is_resize: bool,
+    start: (f64, f64),
+    offset: (f64, f64),
+    base: Vec<Tile>,
+}
+
+const LAYOUT_KEY: &str = "windows_home_tiles";
+const HEADER_HEIGHT: f64 = 60.0;
+const FOOTER_HEIGHT: f64 = 48.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceFilter {
@@ -475,10 +529,16 @@ fn read_snapshot(
 
 #[derive(Clone)]
 enum WinMsg {
-    TabChanged(String),
-    ToggleTabDropdown,
+    GoHome,
     GoToHistory,
-    SetOverviewChartMode(OverviewChartMode),
+    OpenTile(TileId),
+    ToggleEdit,
+    ShowTile(TileId),
+    ResetTiles,
+    BoardPressed(f64, f64),
+    BoardMoved(f64, f64),
+    BoardReleased,
+    BoardCanceled,
     RefreshAll,
     PollTick,
     SnapshotTick,
@@ -564,8 +624,12 @@ enum WinMsg {
 struct MainWindow {
     services: SharedServices,
     tab: ActiveTab,
-    tab_dropdown_open: bool,
-    chart_mode: OverviewChartMode,
+    tiles: Vec<Tile>,
+    is_editing: bool,
+    drag: Option<BoardDrag>,
+    /// Latest events of the provider whose detail page is open.
+    detail_events: Vec<UsageEvent>,
+    popup_height: f64,
     theme: WindowTheme,
     snapshot: Snapshot,
 
@@ -736,6 +800,7 @@ impl MainWindow {
 
     fn reload_snapshot(&mut self) {
         self.snapshot = read_snapshot(&self.services, self.history_filter, self.device_filter);
+        self.load_detail_events();
     }
 }
 
@@ -751,16 +816,29 @@ impl Component for MainWindow {
         let style_timer = context.set_timeout(Duration::from_millis(25), WinMsg::ApplyPopupStyle);
         let focus_timer = context.set_timeout(Duration::from_millis(180), WinMsg::FocusCheckTick);
         let snapshot = read_snapshot(&input.services, HistoryFilter::All, DeviceFilter::AllDevices);
+        let tiles = input
+            .services
+            .db
+            .lock()
+            .ok()
+            .and_then(|d| d.get_sync_state(LAYOUT_KEY))
+            .map(|json| tile_grid::from_json(&json))
+            .unwrap_or_else(tile_grid::default_tiles);
+        let popup_height = home_height(&tiles, false);
         let saved_client_id = input.services.sync.get_saved_client_id();
         let saved_device_name = snapshot.sync.device_name.clone();
         let saved_aistudio_project = snapshot.aistudio.project_id.clone();
         let saved_aistudio_limit = snapshot.aistudio.daily_limit.to_string();
 
-        Self {
+        #[allow(unused_mut)]
+        let mut window = Self {
             services: input.services.clone(),
             tab: ActiveTab::Overview,
-            tab_dropdown_open: false,
-            chart_mode: OverviewChartMode::Bars,
+            tiles,
+            is_editing: false,
+            drag: None,
+            detail_events: Vec::new(),
+            popup_height,
             theme: WindowTheme::System,
             snapshot,
             claude_label: String::new(),
@@ -810,7 +888,10 @@ impl Component for MainWindow {
             _bg_claude: None,
             _bg_agy: None,
             _bg_gemini: None,
-        }
+        };
+        #[cfg(feature = "preview")]
+        window.apply_preview();
+        window
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
@@ -833,32 +914,33 @@ impl Component for MainWindow {
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
         match message {
-            WinMsg::TabChanged(label) => {
-                self.tab_dropdown_open = false;
-                if label.starts_with("Claude") {
-                    self.tab = ActiveTab::Claude;
-                } else if label.starts_with("Antigravity") {
-                    self.tab = ActiveTab::Antigravity;
-                } else if label.starts_with("Gemini") {
-                    self.tab = ActiveTab::Gemini;
-                } else if label.starts_with("AI Studio") {
-                    self.tab = ActiveTab::AiStudio;
-                } else if label.starts_with("ChatGPT") {
-                    self.tab = ActiveTab::ChatGpt;
-                } else if label.starts_with("Lịch sử") {
-                    self.tab = ActiveTab::History;
-                } else if label.starts_with("Tổng quan") {
-                    self.tab = ActiveTab::Overview;
+            WinMsg::GoHome => self.open_tab(ActiveTab::Overview),
+            WinMsg::GoToHistory => self.open_tab(ActiveTab::History),
+            WinMsg::OpenTile(id) => self.open_tab(ActiveTab::for_tile(id)),
+            WinMsg::ToggleEdit => {
+                if self.is_editing {
+                    tile_grid::collapse_empty_rows(&mut self.tiles);
+                    self.save_tiles();
                 }
+                self.drag = None;
+                self.is_editing = !self.is_editing;
+                self.fit_popup();
             }
-            WinMsg::ToggleTabDropdown => {
-                self.tab_dropdown_open = !self.tab_dropdown_open;
+            WinMsg::ShowTile(id) => {
+                tile_grid::show(&mut self.tiles, id);
+                self.save_tiles();
             }
-            WinMsg::GoToHistory => {
-                self.tab = ActiveTab::History;
+            WinMsg::ResetTiles => {
+                self.tiles = tile_grid::default_tiles();
+                self.save_tiles();
             }
-            WinMsg::SetOverviewChartMode(mode) => {
-                self.chart_mode = mode;
+            WinMsg::BoardPressed(x, y) => self.board_pressed(x, y),
+            WinMsg::BoardMoved(x, y) => self.board_moved(x, y),
+            WinMsg::BoardReleased => self.board_released(),
+            WinMsg::BoardCanceled => {
+                if let Some(drag) = self.drag.take() {
+                    self.tiles = drag.base;
+                }
             }
             WinMsg::RefreshAll => {
                 self.trigger_refresh(context);
@@ -874,7 +956,7 @@ impl Component for MainWindow {
             }
             WinMsg::ApplyPopupStyle => {
                 if !self.popup_styled {
-                    if apply_tray_popup_style(self.anchor) {
+                    if apply_tray_popup_style(self.anchor, self.popup_height) {
                         self.popup_styled = true;
                     } else if self.opened_at.elapsed() < Duration::from_secs(2) {
                         self._style_timer = context
@@ -884,6 +966,7 @@ impl Component for MainWindow {
             }
             WinMsg::FocusCheckTick => {
                 if self.opened_at.elapsed() >= Duration::from_millis(450)
+                    && !cfg!(feature = "preview")
                     && foreground_is_other_process()
                 {
                     POPUP_VISIBLE.store(false, Ordering::Relaxed);
@@ -1219,13 +1302,7 @@ impl Component for MainWindow {
                 self.device_filter = df;
                 self.reload_snapshot();
             }
-            WinMsg::OpenSettings => {
-                if self.tab == ActiveTab::Settings {
-                    self.tab = ActiveTab::Overview;
-                } else {
-                    self.tab = ActiveTab::Settings;
-                }
-            }
+            WinMsg::OpenSettings => self.open_tab(ActiveTab::Settings),
             WinMsg::SetUpdateChannel(ch) => {
                 self.services.updater.set_channel(ch);
                 self.settings_notice = Some((
@@ -1465,375 +1542,662 @@ impl Component for MainWindow {
             WindowTheme::Dark => "Tối",
         };
 
-        // Header
-        let header = Grid::new()
+        let sections: Vec<View> = match self.tab {
+            ActiveTab::Overview => return self.build_home(input, context, is_loading),
+            ActiveTab::History => self.build_history_sections(context),
+            ActiveTab::Settings => {
+                let mut sections = vec![setting_row(
+                    "Giao diện",
+                    Button::new()
+                        .content(theme_label)
+                        .on_click(context.message(WinMsg::CycleTheme)),
+                )];
+                sections.extend(self.build_settings_sections(context));
+                sections
+            }
+            ActiveTab::Claude
+            | ActiveTab::Antigravity
+            | ActiveTab::Gemini
+            | ActiveTab::AiStudio
+            | ActiveTab::ChatGpt
+            | ActiveTab::Web(_) => self.build_detail_sections(context),
+        };
+        let title = match self.tab {
+            ActiveTab::History => "Lịch sử",
+            ActiveTab::Settings => "Cài đặt",
+            tab => tab.tile().map_or("", TileId::name),
+        };
+        self.build_page(title, sections, is_loading, context)
+    }
+}
+
+/// Height of the home page in DIPs.
+fn home_height(tiles: &[Tile], is_editing: bool) -> f64 {
+    let rows = tile_grid::row_count(tiles).max(1) + if is_editing { 1 } else { 0 };
+    let board = home_ui::cell_origin(0, rows).1 - home_ui::GAP;
+    // Room for up to two lines of "add tile" buttons.
+    let add_buttons = if is_editing { 84.0 } else { 0.0 };
+    HEADER_HEIGHT + board + add_buttons + home_ui::PAGE_PADDING + FOOTER_HEIGHT
+}
+
+fn setting_row(label: &str, control: impl Into<View>) -> View {
+    home_ui::card(
+        Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(8.0)
             .children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        TextBlock::new()
-                            .text("Usage Follow")
-                            .font_size(18.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .text(&format!("v{CURRENT_VERSION}"))
-                            .font_size(11.0)
-                            .foreground(Color::rgb(120, 125, 135))
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-                StackPanel::new()
-                    .grid_column(1)
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        ProgressRing::new()
-                            .is_active(is_loading)
-                            .width(18.0)
-                            .height(18.0),
-                        Button::new()
-                            .content("Làm mới")
-                            .on_click(context.message(WinMsg::RefreshAll)),
-                        filter_pill(
-                            Button::new()
-                                .content("Cài đặt")
-                                .on_click(context.message(WinMsg::OpenSettings)),
-                            self.tab == ActiveTab::Settings,
-                        ),
-                        Button::new()
-                            .content(theme_label)
-                            .on_click(context.message(WinMsg::CycleTheme)),
-                    )),
-            ));
+                home_ui::text(label, 14.0).vertical_alignment(VerticalAlignment::Center),
+                Border::new().grid_column(1).content(control),
+            )),
+    )
+    .into()
+}
 
-        // Tab labels with 2-decimal live percentages
-        let claude_max = self
-            .snapshot
-            .claude_accounts
-            .iter()
-            .filter(|a| a.enabled)
-            .filter_map(|a| a.max_used_percent())
-            .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))));
-        let claude_tab_label = match claude_max {
-            Some(p) => format!("Claude ({p:.2}%)"),
-            None => "Claude".to_string(),
+// Home, tile editing and page frame
+impl MainWindow {
+    fn open_tab(&mut self, tab: ActiveTab) {
+        self.tab = tab;
+        self.is_editing = false;
+        self.drag = None;
+        self.load_detail_events();
+        self.fit_popup();
+    }
+
+    fn load_detail_events(&mut self) {
+        self.detail_events = match (self.tab.tile(), self.services.db.lock()) {
+            (Some(id), Ok(db)) => db
+                .query_events_filtered(Some(id.name()), None, None, 40)
+                .into_iter()
+                .filter(|e| e.scope != "UsageSync")
+                .take(5)
+                .collect(),
+            _ => Vec::new(),
         };
+    }
 
-        let agy_tab_label = match self.snapshot.agy.as_ref() {
-            Some(agy) if agy.connected => match agy.max_used_percent() {
-                Some(p) => format!("Antigravity ({p:.2}%)"),
-                None => "Antigravity".to_string(),
-            },
-            _ => "Antigravity".to_string(),
+    #[cfg(feature = "preview")]
+    fn apply_preview(&mut self) {
+        self.theme = crate::preview::theme();
+        let page = crate::preview::page();
+        for id in [TileId::Grok, TileId::DeepSeek] {
+            tile_grid::show(&mut self.tiles, id);
+        }
+        self.tab = match page.as_str() {
+            "settings" => ActiveTab::Settings,
+            "history" => ActiveTab::History,
+            name => TileId::ALL
+                .into_iter()
+                .find(|id| id.name() == name)
+                .map_or(ActiveTab::Overview, ActiveTab::for_tile),
         };
+        self.is_editing = page == "edit";
+        self.load_detail_events();
+        self.popup_height = match self.tab {
+            ActiveTab::Overview => home_height(&self.tiles, self.is_editing),
+            _ => POPUP_HEIGHT_DIP,
+        };
+    }
 
-        let nav_bar: View = if self.tab == ActiveTab::Settings {
-            Grid::new()
-                .grid_row(1)
-                .columns([GridLength::Auto, GridLength::STAR])
-                .column_spacing(10.0)
-                .children((
-                    Button::new()
-                        .content("← Quay lại")
-                        .on_click(context.message(WinMsg::TabChanged("Tổng quan".to_string()))),
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text("Cài đặt ứng dụng")
-                        .font_size(14.0)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .vertical_alignment(VerticalAlignment::Center),
-                ))
-                .into()
+    /// Resizes the popup to the current page.
+    fn fit_popup(&mut self) {
+        let height = match self.tab {
+            ActiveTab::Overview => home_height(&self.tiles, self.is_editing),
+            _ => POPUP_HEIGHT_DIP,
+        };
+        if height != self.popup_height {
+            self.popup_height = height;
+            resize_popup(self.anchor, height);
+        }
+    }
+
+    fn save_tiles(&mut self) {
+        if let Ok(db) = self.services.db.lock() {
+            db.set_sync_state(LAYOUT_KEY, &tile_grid::to_json(&self.tiles));
+        }
+        self.fit_popup();
+    }
+
+    fn quota_for(&self, id: TileId) -> home_ui::ToolQuota {
+        #[cfg(feature = "preview")]
+        if let Some(quota) = crate::preview::quota(id) {
+            return quota;
+        }
+        let snap = &self.snapshot;
+        match id {
+            TileId::Claude => home_ui::claude_quota(&snap.claude_accounts),
+            TileId::Antigravity => home_ui::antigravity_quota(snap.agy.as_ref()),
+            TileId::Gemini => home_ui::gemini_quota(&snap.gemini),
+            TileId::AiStudio => home_ui::aistudio_quota(&snap.aistudio),
+            TileId::ChatGpt => home_ui::chatgpt_quota(&snap.chatgpt),
+            TileId::Activity => home_ui::ToolQuota::default(),
+            web => {
+                let turns = |hours| {
+                    self.services
+                        .db
+                        .lock()
+                        .map(|d| d.count_provider_events(web.name(), hours))
+                        .unwrap_or(0)
+                };
+                home_ui::web_quota(turns(5), turns(168))
+            }
+        }
+    }
+
+    fn board_pressed(&mut self, x: f64, y: f64) {
+        let hit = self.tiles.iter().filter(|t| t.visible).find_map(|t| {
+            let (left, top) = home_ui::cell_origin(t.col, t.row);
+            let (width, height) = home_ui::tile_size(t);
+            let (dx, dy) = (x - left, y - top);
+            let inside = dx >= 0.0 && dy >= 0.0 && dx < width && dy < height;
+            inside.then_some((t.id, dx, dy, width - dx, height - dy))
+        });
+        let Some((id, from_left, from_top, from_right, from_bottom)) = hit else {
+            return;
+        };
+        if from_left < 26.0 && from_top < 26.0 {
+            tile_grid::hide(&mut self.tiles, id);
+            self.save_tiles();
+            return;
+        }
+        self.drag = Some(BoardDrag {
+            id,
+            is_resize: from_right < 24.0 && from_bottom < 24.0,
+            start: (x, y),
+            offset: (0.0, 0.0),
+            base: self.tiles.clone(),
+        });
+    }
+
+    fn board_moved(&mut self, x: f64, y: f64) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        drag.offset = (x - drag.start.0, y - drag.start.1);
+        let Some(tile) = drag.base.iter().find(|t| t.id == drag.id) else {
+            return;
+        };
+        let steps = (
+            (drag.offset.0 / (home_ui::CELL_WIDTH + home_ui::GAP)).round() as i32,
+            (drag.offset.1 / (home_ui::CELL_HEIGHT + home_ui::GAP)).round() as i32,
+        );
+        self.tiles = if drag.is_resize {
+            let (cols, rows) = tile.span();
+            let style = style_for(drag.id, cols + steps.0, rows + steps.1);
+            tile_grid::placing(&drag.base, drag.id, style, tile.col, tile.row)
         } else {
-            let _ = (&claude_tab_label, &agy_tab_label);
-            let is_ai_tab = matches!(
-                self.tab,
-                ActiveTab::Claude
-                    | ActiveTab::Antigravity
-                    | ActiveTab::Gemini
-                    | ActiveTab::AiStudio
-                    | ActiveTab::ChatGpt
-            );
-            let (ai_icon, ai_label): (View, &str) = match self.tab {
-                ActiveTab::Claude => (provider_logo_view("Claude", 15.0), "Claude"),
-                ActiveTab::Antigravity => (provider_logo_view("Antigravity", 15.0), "Antigravity"),
-                ActiveTab::Gemini => (provider_logo_view("Gemini", 15.0), "Gemini"),
-                ActiveTab::AiStudio => (provider_logo_view("AI Studio", 15.0), "AI Studio"),
-                ActiveTab::ChatGpt => (provider_logo_view("ChatGPT", 15.0), "ChatGPT"),
-                _ => (SymbolIcon::new().symbol(Symbol::AllApps).into(), "Công cụ AI"),
-            };
+            let last_row = tile_grid::row_count(&drag.base);
+            let row = (tile.row + steps.1).min(last_row);
+            tile_grid::placing(&drag.base, drag.id, tile.style, tile.col + steps.0, row)
+        };
+    }
 
-            let overview_btn = Border::new().grid_column(0).content(tab_item_button(
-                SymbolIcon::new().symbol(Symbol::AllApps).into(),
-                "Tổng quan",
-                self.tab == ActiveTab::Overview,
-                context.message(WinMsg::TabChanged("Tổng quan".to_string())),
-            ));
+    fn board_released(&mut self) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        // A click on the corner, without dragging, steps to the next size.
+        let is_click = drag.offset.0.abs() < 4.0 && drag.offset.1.abs() < 4.0;
+        if drag.is_resize && is_click {
+            if let Some(tile) = drag.base.iter().find(|t| t.id == drag.id) {
+                let style = next_style(tile.id, tile.style);
+                self.tiles =
+                    tile_grid::placing(&drag.base, tile.id, style, tile.col, tile.row);
+            }
+        }
+        self.save_tiles();
+    }
 
-            let ai_trigger = Border::new().grid_column(1).content(
-                filter_pill(
-                    Button::new()
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::ToggleTabDropdown))
-                        .content(
-                            Grid::new()
-                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                                .column_spacing(6.0)
-                                .children((
-                                    Border::new().grid_column(0).content(ai_icon),
-                                    TextBlock::new()
-                                        .grid_column(1)
-                                        .text(ai_label)
-                                        .font_size(12.5)
-                                        .font_weight(if is_ai_tab {
-                                            FontWeight::SEMI_BOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                    TextBlock::new()
-                                        .grid_column(2)
-                                        .text(if self.tab_dropdown_open { "▴" } else { "▾" })
-                                        .font_size(11.0)
-                                        .foreground(Color::rgb(130, 135, 145))
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                )),
-                        ),
-                    is_ai_tab || self.tab_dropdown_open,
-                ),
-            );
-
-            let history_btn = Border::new().grid_column(2).content(tab_item_button(
-                SymbolIcon::new().symbol(Symbol::Clock).into(),
-                "Lịch sử",
-                self.tab == ActiveTab::History,
-                context.message(WinMsg::TabChanged("Lịch sử".to_string())),
-            ));
-
-            let top_row = Grid::new()
-                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                .column_spacing(6.0)
-                .children((overview_btn, ai_trigger, history_btn));
-
-            let mut nav_stack: Vec<View> = vec![top_row.into()];
-            if self.tab_dropdown_open {
-                let items: Vec<(View, &str, ActiveTab)> = vec![
-                    (provider_logo_view("Claude", 16.0), "Claude", ActiveTab::Claude),
-                    (provider_logo_view("Antigravity", 16.0), "Antigravity", ActiveTab::Antigravity),
-                    (provider_logo_view("Gemini", 16.0), "Gemini", ActiveTab::Gemini),
-                    (provider_logo_view("AI Studio", 16.0), "AI Studio", ActiveTab::AiStudio),
-                    (provider_logo_view("ChatGPT", 16.0), "ChatGPT", ActiveTab::ChatGpt),
-                ];
-                let rows: Vec<View> = items
-                    .into_iter()
-                    .map(|(icon, label, kind)| {
-                        let active = self.tab == kind;
-                        let lbl = label.to_string();
+    fn build_home(
+        &self,
+        input: &MainWindowInput,
+        context: &mut ViewContext<Self>,
+        is_loading: bool,
+    ) -> View {
+        let has_update = self.snapshot.updater.available.is_some();
+        let header = if self.is_editing {
+            page_header(None, "Chỉnh sửa thẻ", Vec::new())
+        } else {
+            page_header(
+                Some(CURRENT_VERSION),
+                "Usage Follow",
+                vec![
+                    ProgressRing::new()
+                        .is_active(is_loading)
+                        .width(16.0)
+                        .height(16.0)
+                        .into(),
+                    home_ui::icon_button("\u{E72C}", "Làm mới", context.message(WinMsg::RefreshAll)),
+                    if has_update {
                         Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("Có bản mới")
+                            .on_click(context.message(WinMsg::OpenSettings))
+                            .into()
+                    } else {
+                        home_ui::icon_button(
+                            "\u{E896}",
+                            "Cập nhật",
+                            context.message(WinMsg::OpenSettings),
+                        )
+                    },
+                ],
+            )
+        };
+
+        let mut body: Vec<View> = vec![self.build_board(context)];
+        if self.is_editing {
+            body.push(self.build_add_buttons(context));
+        }
+        let footer_buttons: Vec<View> = if self.is_editing {
+            vec![
+                Button::new()
+                    .content("Đặt lại")
+                    .on_click(context.message(WinMsg::ResetTiles))
+                    .into(),
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .content("Xong")
+                    .on_click(context.message(WinMsg::ToggleEdit))
+                    .into(),
+            ]
+        } else {
+            vec![
+                home_ui::icon_button("\u{E81C}", "Lịch sử", context.message(WinMsg::GoToHistory)),
+                home_ui::icon_button("\u{E70F}", "Chỉnh sửa thẻ", context.message(WinMsg::ToggleEdit)),
+                home_ui::icon_button("\u{E713}", "Cài đặt", context.message(WinMsg::OpenSettings)),
+                home_ui::icon_button("\u{E7E8}", "Thoát", input.on_quit.clone()),
+            ]
+        };
+        let status = if self.is_editing {
+            "Kéo để di chuyển, kéo góc để đổi cỡ".to_string()
+        } else if !crate::ingest_server::is_listening() {
+            "Chưa mở được cổng 47821".to_string()
+        } else {
+            match self.last_updated() {
+                Some(time) => format!("Đã kết nối · cập nhật {time}"),
+                None => "Đã kết nối".to_string(),
+            }
+        };
+
+        page_frame(
+            header,
+            body,
+            Some((status, footer_buttons)),
+        )
+    }
+
+    fn last_updated(&self) -> Option<String> {
+        let snap = &self.snapshot;
+        let claude = snap.claude_accounts.iter().filter_map(|a| a.last_updated).max();
+        let agy = snap.agy.as_ref().and_then(|a| a.last_updated);
+        [claude, agy, snap.gemini.last_updated, snap.chatgpt.last_updated]
+            .into_iter()
+            .flatten()
+            .max()
+            .map(|t| t.format("%H:%M").to_string())
+    }
+
+    fn build_board(&self, context: &mut ViewContext<Self>) -> View {
+        let rows = tile_grid::row_count(&self.tiles)
+            .max(self.drag.as_ref().map_or(0, |d| tile_grid::row_count(&d.base)))
+            .max(1)
+            + if self.is_editing { 1 } else { 0 };
+        let height = home_ui::cell_origin(0, rows).1 - home_ui::GAP;
+        let latest_age = self
+            .snapshot
+            .overview_stats
+            .recent
+            .first()
+            .map(|e| format_relative_iso(&e.timestamp))
+            .unwrap_or_default();
+
+        // One child per tile in a fixed order, so every tile keeps its identity while others move.
+        let mut children: Vec<View> = Vec::new();
+        if self.is_editing {
+            children.push(empty_slots(&self.tiles, rows));
+        }
+        for id in TileId::ALL {
+            let Some(tile) = self.tiles.iter().find(|t| t.id == id && t.visible) else {
+                children.push(Border::new().width(0.0).height(0.0).into());
+                continue;
+            };
+            let quota = self.quota_for(id);
+            let face =
+                home_ui::tile_face(tile, &quota, &self.snapshot.overview_stats, &latest_age);
+            let (x, y) = home_ui::cell_origin(tile.col, tile.row);
+            let moving = self.drag.as_ref().filter(|d| d.id == id && !d.is_resize);
+            let frame = home_ui::tile_frame(tile, &quota);
+            let frame = match moving {
+                // Follows the pointer from where it was picked up; the others glide to their cells.
+                Some(drag) => {
+                    let (x, y) = drag
+                        .base
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map_or((x, y), |t| home_ui::cell_origin(t.col, t.row));
+                    frame
+                        .translation(x + drag.offset.0, y + drag.offset.1)
+                        .translation_transition(Duration::ZERO)
+                        .opacity(0.92)
+                }
+                None => frame
+                    .translation(x, y)
+                    .translation_transition(Duration::from_millis(180)),
+            };
+            children.push(if self.is_editing {
+                frame.content(home_ui::edit_marks(face)).into()
+            } else {
+                frame
+                    .content(
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .padding(0.0)
+                            .automation_name(id.name())
                             .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Stretch)
                             .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                            .on_click(context.message(WinMsg::TabChanged(lbl)))
-                            .content(
-                                Grid::new()
-                                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                                    .column_spacing(10.0)
-                                    .children((
-                                        Border::new().grid_column(0).content(icon),
-                                        TextBlock::new()
-                                            .grid_column(1)
-                                            .text(label)
-                                            .font_size(12.5)
-                                            .font_weight(if active {
-                                                FontWeight::SEMI_BOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .vertical_alignment(VerticalAlignment::Center),
-                                        TextBlock::new()
-                                            .grid_column(2)
-                                            .text(if active { "✓" } else { "" })
-                                            .font_size(12.0)
-                                            .foreground(Color::rgb(59, 130, 246))
-                                            .vertical_alignment(VerticalAlignment::Center),
-                                    )),
-                            )
+                            .vertical_content_alignment(VerticalAlignment::Stretch)
+                            .content(face)
+                            .on_click(context.message(WinMsg::OpenTile(id))),
+                    )
+                    .into()
+            });
+        }
+
+        let grid = Grid::new()
+            .width(home_ui::CONTENT_WIDTH)
+            .height(height)
+            .children(children);
+        if !self.is_editing {
+            return grid.into();
+        }
+        Border::new()
+            .background(Color::transparent())
+            .capture_pointer_on_press(true)
+            .on_pointer_pressed(context.callback(|e: PointerEventInfo| WinMsg::BoardPressed(e.x, e.y)))
+            .on_pointer_moved(context.callback(|e: PointerEventInfo| WinMsg::BoardMoved(e.x, e.y)))
+            .on_pointer_released(context.callback(|_: PointerEventInfo| WinMsg::BoardReleased))
+            .on_pointer_canceled(context.message(WinMsg::BoardCanceled))
+            .content(grid)
+            .into()
+    }
+
+    fn build_add_buttons(&self, context: &mut ViewContext<Self>) -> View {
+        let hidden: Vec<TileId> = TileId::ALL
+            .into_iter()
+            .filter(|id| !self.tiles.iter().any(|t| t.id == *id && t.visible))
+            .collect();
+        let lines: Vec<View> = hidden
+            .chunks(3)
+            .map(|line| {
+                let buttons: Vec<View> = line
+                    .iter()
+                    .map(|&id| {
+                        Button::new()
+                            .content(format!("+ {}", id.name()).as_str())
+                            .on_click(context.message(WinMsg::ShowTile(id)))
                             .into()
                     })
                     .collect();
-                nav_stack.push(card_border(StackPanel::new().spacing(4.0).children(rows)));
-            }
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children(buttons)
+                    .into()
+            })
+            .collect();
+        StackPanel::new().spacing(6.0).children(lines).into()
+    }
 
-            StackPanel::new()
-                .grid_row(1)
-                .spacing(6.0)
-                .children(nav_stack)
-                .into()
+    fn build_detail_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
+        let Some(id) = self.tab.tile() else {
+            return Vec::new();
         };
+        let quota = self.quota_for(id);
+        let mut out = home_ui::quota_cards(id, &quota);
 
-        let mut sections: Vec<View> = Vec::new();
-
-        // Compact update banner when a newer version is available (hidden on Settings tab since full panel is shown there)
-        if self.tab != ActiveTab::Settings {
-            if let Some(ref manifest) = self.snapshot.updater.available {
-                sections.push(
-                    Border::new()
-                        .corner_radius(8.0)
-                        .border_thickness(Thickness::uniform(1.0))
-                        .border_brush(Color::rgb(59, 130, 246))
-                        .background(Color::argb(28, 59, 130, 246))
-                        .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
-                        .content(
-                            Grid::new()
-                                .columns([GridLength::STAR, GridLength::Auto])
-                                .column_spacing(8.0)
-                                .children((
-                                    TextBlock::new()
-                                        .text(&format!(
-                                            "Có bản mới v{} sẵn sàng cập nhật",
-                                            manifest.version
-                                        ))
-                                        .font_size(12.0)
-                                        .font_weight(FontWeight::SEMI_BOLD)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                    Button::new()
-                                        .grid_column(1)
-                                        .content("Xem & Cập nhật")
-                                        .on_click(context.message(WinMsg::OpenSettings)),
-                                )),
-                        )
-                        .into(),
-                );
-            }
+        let mut rows: Vec<View> = vec![Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((
+                home_ui::strong("Prompt gần nhất", 14.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+                Button::new()
+                    .grid_column(1)
+                    .style(ButtonStyle::TextLink)
+                    .content("Xem tất cả")
+                    .on_click(context.message(WinMsg::GoToHistory)),
+            ))
+            .into()];
+        if self.detail_events.is_empty() {
+            rows.push(home_ui::dim("Chưa có lịch sử.", 12.0).into());
         }
+        for event in &self.detail_events {
+            let delta = if event.delta_percent > 0.0 {
+                format!("+{}%", (event.delta_percent * 100.0).round() / 100.0)
+            } else {
+                String::new()
+            };
+            let sub = format!(
+                "{} · {} · {}",
+                event.model,
+                event.effort,
+                format_relative_iso(&event.timestamp)
+            );
+            rows.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(10.0)
+                    .children((
+                        StackPanel::new().children((
+                            home_ui::text(&crate::overview_stats::clean_event_title(event), 14.0),
+                            home_ui::dim(&sub, 12.0),
+                        )),
+                        home_ui::strong(&delta, 14.0).grid_column(1),
+                    ))
+                    .into(),
+            );
+        }
+        out.push(home_ui::card(StackPanel::new().spacing(8.0).children(rows)).into());
 
-        let tab_sections: Vec<View> = match self.tab {
-            ActiveTab::Overview => self.build_overview_sections(context),
+        let account_sections = match self.tab {
             ActiveTab::Claude => self.build_claude_sections(context),
             ActiveTab::Antigravity => self.build_agy_sections(context),
             ActiveTab::Gemini => self.build_gemini_sections(context),
             ActiveTab::AiStudio => self.build_aistudio_sections(context),
             ActiveTab::ChatGpt => self.build_chatgpt_sections(context),
-            ActiveTab::History => self.build_history_sections(context),
-            ActiveTab::Settings => self.build_settings_sections(context),
+            _ => Vec::new(),
         };
-        sections.extend(tab_sections);
-
-        let body = ScrollViewer::new()
-            .grid_row(2)
-            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-            .content(
-                StackPanel::new()
-                    .spacing(10.0)
-                    .margin(Thickness::new(0.0, 2.0, 4.0, 4.0))
-                    .children(sections),
+        if !account_sections.is_empty() {
+            out.push(
+                Expander::new()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                    .is_expanded(!quota.has_data())
+                    .header("Tài khoản và kết nối")
+                    .content(StackPanel::new().spacing(10.0).children(account_sections))
+                    .into(),
             );
+        }
+        if let Some(url) = id.web_url() {
+            if let Ok(link) = HyperlinkButton::new().navigate_uri(url) {
+                out.push(link.content(format!("Mở {}", id.name()).as_str()).into());
+            }
+        }
+        out
+    }
 
-        // Footer
-        let latest_claude_time = self
-            .snapshot
-            .claude_accounts
-            .iter()
-            .filter_map(|a| a.last_updated)
-            .max()
-            .map(|t| t.format("%H:%M:%S").to_string());
-        let latest_agy_time = self
-            .snapshot
-            .agy
-            .as_ref()
-            .and_then(|a| a.last_updated)
-            .map(|t| t.format("%H:%M:%S").to_string());
-        let latest_gemini_time = self
-            .snapshot
-            .gemini
-            .last_updated
-            .map(|t| t.format("%H:%M:%S").to_string());
-
-        let updated_str = latest_claude_time
-            .or(latest_agy_time)
-            .or(latest_gemini_time)
-            .map(|t| format!("Cập nhật lúc {t}"))
-            .unwrap_or_else(|| "Tự động làm mới mỗi 60s".to_string());
-
-        let footer = Grid::new()
-            .grid_row(3)
-            .columns([GridLength::STAR, GridLength::Auto])
+    /// History, settings and detail pages: back button, title, scrolling content.
+    fn build_page(
+        &self,
+        title: &str,
+        sections: Vec<View>,
+        is_loading: bool,
+        context: &mut ViewContext<Self>,
+    ) -> View {
+        let mut left: Vec<View> = vec![home_ui::icon_button(
+            "\u{E72B}",
+            "Quay lại",
+            context.message(WinMsg::GoHome),
+        )];
+        if self.tab.tile().is_some() {
+            left.push(provider_logo_view(title, 20.0));
+        }
+        left.push(
+            home_ui::strong(title, 14.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+        let header = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .children((
-                TextBlock::new()
-                    .text(&updated_str)
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .vertical_alignment(VerticalAlignment::Center),
                 StackPanel::new()
-                    .grid_column(1)
                     .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .children((
-                        Button::new()
-                            .content("Mở DB")
-                            .on_click(context.message(WinMsg::OpenDbFolder)),
-                        Button::new()
-                            .content("Thoát")
-                            .on_click(input.on_quit.clone()),
-                    )),
+                    .spacing(8.0)
+                    .children(left),
+                ProgressRing::new()
+                    .grid_column(1)
+                    .is_active(is_loading)
+                    .width(16.0)
+                    .height(16.0),
+                Border::new().grid_column(2).content(home_ui::icon_button(
+                    "\u{E72C}",
+                    "Làm mới",
+                    context.message(WinMsg::RefreshAll),
+                )),
             ));
-
-        let root = Grid::new()
-            .margin(Thickness::uniform(14.0))
-            .row_spacing(10.0)
-            .rows([
-                GridLength::Auto,
-                GridLength::Auto,
-                GridLength::STAR,
-                GridLength::Auto,
-            ])
-            .children((header, nav_bar, body, footer));
-
-        root.into()
+        page_frame(header.into(), sections, None)
     }
 }
 
-impl MainWindow {
-    fn build_overview_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out = Vec::new();
-        let agy_opt = self.snapshot.agy.as_ref();
-
-        if let Some(banner) = build_alert_banner(
-            &self.snapshot.claude_accounts,
-            agy_opt,
-            &self.snapshot.gemini,
-            &self.snapshot.chatgpt,
-        ) {
-            out.push(banner);
-        }
-
-        out.push(build_antigravity_card(agy_opt));
-
-        out.push(build_provider_grid(
-            &self.snapshot.claude_accounts,
-            &self.snapshot.chatgpt,
-            &self.snapshot.gemini,
-            &self.snapshot.overview_stats,
-        ));
-
-        out.push(build_chart_card(
-            &self.snapshot.overview_stats,
-            self.chart_mode == OverviewChartMode::Line,
-            context.message(WinMsg::SetOverviewChartMode(OverviewChartMode::Bars)),
-            context.message(WinMsg::SetOverviewChartMode(OverviewChartMode::Line)),
-        ));
-
-        out.push(build_recent_card(
-            &self.snapshot.overview_stats,
-            context.message(WinMsg::GoToHistory),
-        ));
-
-        out
+/// Style whose size is closest to the requested number of cells.
+fn style_for(id: TileId, cols: i32, rows: i32) -> TileStyle {
+    if id == TileId::Activity {
+        return if cols >= 3 { TileStyle::Wide } else { TileStyle::Large };
     }
+    match (cols, rows) {
+        (c, r) if r >= 2 && c <= 2 => TileStyle::Large,
+        (c, _) if c <= 1 => TileStyle::Small,
+        (2, _) => TileStyle::Medium,
+        (3, _) => TileStyle::Long,
+        _ => TileStyle::Wide,
+    }
+}
+
+fn next_style(id: TileId, style: TileStyle) -> TileStyle {
+    match style {
+        TileStyle::Large if id == TileId::Activity => TileStyle::Wide,
+        TileStyle::Small => TileStyle::Medium,
+        TileStyle::Medium => TileStyle::Long,
+        TileStyle::Long => TileStyle::Wide,
+        TileStyle::Wide => TileStyle::Large,
+        TileStyle::Large => TileStyle::Small,
+    }
+}
+
+/// Faint outlines of the free cells, shown while editing.
+fn empty_slots(tiles: &[Tile], rows: i32) -> View {
+    let taken = tile_grid::occupied(tiles);
+    let slots: Vec<View> = (0..rows)
+        .flat_map(|row| (0..tile_grid::COLUMNS).map(move |col| (col, row)))
+        .filter(|cell| !taken.contains(cell))
+        .map(|(col, row)| {
+            let (x, y) = home_ui::cell_origin(col, row);
+            Border::new()
+                .canvas_left(x)
+                .canvas_top(y)
+                .width(home_ui::CELL_WIDTH)
+                .height(home_ui::CELL_HEIGHT)
+                .corner_radius(6.0)
+                .border_thickness(1.0)
+                .border_brush(Color::argb(70, 128, 128, 128))
+                .background(Color::argb(16, 128, 128, 128))
+                .into()
+        })
+        .collect();
+    Canvas::new().children(slots).into()
+}
+
+fn page_header(version: Option<&str>, title: &str, buttons: Vec<View>) -> View {
+    let mut left: Vec<View> = vec![home_ui::strong(title, 14.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()];
+    if let Some(version) = version {
+        left.push(
+            home_ui::dim(version, 12.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+    }
+    Grid::new()
+        .height(32.0)
+        .columns([GridLength::STAR, GridLength::Auto])
+        .children((
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children(left),
+            StackPanel::new()
+                .grid_column(1)
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .children(buttons),
+        ))
+        .into()
+}
+
+/// Header, scrolling body and an optional command bar along the bottom edge.
+fn page_frame(header: View, body: Vec<View>, footer: Option<(String, Vec<View>)>) -> View {
+    let padding = home_ui::PAGE_PADDING;
+    let mut rows: Vec<View> = vec![
+        Border::new()
+            .padding(Thickness::new(padding, 14.0, padding, 14.0))
+            .content(header)
+            .into(),
+        ScrollViewer::new()
+            .grid_row(1)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .content(
+                StackPanel::new()
+                    .spacing(home_ui::GAP)
+                    .width(home_ui::CONTENT_WIDTH)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .margin(Thickness::new(0.0, 0.0, 0.0, padding))
+                    .children(body),
+            )
+            .into(),
+    ];
+    if let Some((status, buttons)) = footer {
+        rows.push(
+            Border::new()
+                .grid_row(2)
+                .height(FOOTER_HEIGHT)
+                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                .border_brush(ThemeBrush::CardStroke)
+                .background(Color::argb(18, 128, 128, 128))
+                .padding(Thickness::new(padding, 0.0, 12.0, 0.0))
+                .content(
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .children((
+                            home_ui::dim(&status, 12.0)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            StackPanel::new()
+                                .grid_column(1)
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children(buttons),
+                        )),
+                )
+                .into(),
+        );
+    }
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .children(rows)
+        .into()
+}
+
+impl MainWindow {
     fn build_claude_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
 
