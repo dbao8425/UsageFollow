@@ -55,7 +55,7 @@ jobs:
 
       - name: Install Windows App Runtime
         run: |
-          Invoke-WebRequest https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe -OutFile ../runtime.exe
+          Invoke-WebRequest https://aka.ms/windowsappsdk/2.6/2.6.4/windowsappruntimeinstall-x64.exe -OutFile ../runtime.exe
           Start-Process ../runtime.exe -ArgumentList '--quiet' -Wait
           Get-AppxPackage *WindowsAppRuntime* | Select-Object Name, Version
 

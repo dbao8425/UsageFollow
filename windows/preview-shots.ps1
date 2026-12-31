@@ -1,6 +1,8 @@
 # Runs the preview build once per page and captures the popup. Used by windows-preview.yml.
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 $shots = Resolve-Path ../shots
+try { Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2 } catch { "resolution: $_" }
+(New-Object -ComObject Shell.Application).MinimizeAll()
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 "screen: $screen" | Tee-Object "$shots/run.log"
 
