@@ -996,6 +996,8 @@ struct ControlCenterRootView: View {
     @State private var syncClientIdInput: String = ""
     @State private var syncClientSecretInput: String = ""
     @State private var showSyncCreds: Bool = false
+    /// A shorter retention that would delete history, waiting for the user to confirm.
+    @State private var pendingRetention: (choice: SyncRetention, deletes: Int)? = nil
 
     private static let maxPanelHeight: CGFloat = 540
 
@@ -1034,6 +1036,7 @@ struct ControlCenterRootView: View {
         collapseToken += 1
         isCollapsing = false
         morph = 0
+        pendingRetention = nil
         panelHeight = Self.maxPanelHeight
         expansion = PanelExpansion(
             content: content,
@@ -2223,9 +2226,17 @@ struct ControlCenterRootView: View {
         )
     }
 
-    private func cleanQuotaRow(title: String, percent: Double, subtitle: String) -> some View {
+    private func cleanQuotaRow(
+        _ id: ControlCenterTileId,
+        title: String,
+        percent: Double,
+        isLongWindow: Bool,
+        subtitle: String
+    ) -> some View {
         let clamped = min(max(percent, 0), 100)
-        let color = usageColor(clamped)
+        // Same tones and thresholds as the tiles.
+        let ring = DualQuotaRing(kind: id.providerKind ?? .claude, innerPercent: nil, outerPercent: nil)
+        let color = isLongWindow ? ring.colorForOuter(clamped) : ring.colorForInner(clamped)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title)
@@ -2236,7 +2247,7 @@ struct ControlCenterRootView: View {
                 Text(Self.compactPercentText(clamped))
                     .font(.system(size: 12.5, weight: .bold))
                     .monospacedDigit()
-                    .foregroundStyle(clamped > 0 ? color : .secondary)
+                    .foregroundStyle(clamped >= 80 ? Color.orange : clamped > 0 ? Color.primary : Color.secondary)
             }
 
             GeometryReader { geo in
@@ -2284,15 +2295,19 @@ struct ControlCenterRootView: View {
                     quotaGroupCard(title: acct.label) {
                         if let fh = u.five_hour {
                             cleanQuotaRow(
+                                id,
                                 title: "Phiên 5 giờ",
                                 percent: fh.percent,
+                                isLongWindow: false,
                                 subtitle: Self.formatResetDate(fh.resetDate)
                             )
                         }
                         if let sd = u.seven_day {
                             cleanQuotaRow(
+                                id,
                                 title: "Hạn mức 1 tuần",
                                 percent: sd.percent,
+                                isLongWindow: true,
                                 subtitle: Self.formatResetDate(sd.resetDate)
                             )
                         }
@@ -2319,8 +2334,10 @@ struct ControlCenterRootView: View {
                         quotaGroupCard(title: Self.localizedGroupName(grp.name)) {
                             ForEach(grp.windows) { w in
                                 cleanQuotaRow(
+                                    id,
                                     title: Self.localizedWindowLabel(w.label),
                                     percent: w.usedPercent,
+                                    isLongWindow: Self.localizedWindowLabel(w.label) != "Phiên 5 giờ",
                                     subtitle: Self.formatResetDate(w.resetDate)
                                 )
                             }
@@ -2331,8 +2348,10 @@ struct ControlCenterRootView: View {
                 quotaGroupCard(title: "Hạn mức theo Model") {
                     ForEach(agyService.models.prefix(4)) { m in
                         cleanQuotaRow(
+                            id,
                             title: m.label,
                             percent: m.usedPercent,
+                            isLongWindow: true,
                             subtitle: Self.formatResetDate(m.resetDate)
                         )
                     }
@@ -2363,13 +2382,17 @@ struct ControlCenterRootView: View {
             if let acct = geminiService.accounts.first(where: { $0.id == selectedGeminiAccountId }) ?? geminiService.accounts.first {
                 quotaGroupCard(title: acct.label) {
                     cleanQuotaRow(
+                        id,
                         title: "Phiên 5 giờ",
                         percent: acct.fiveHourPercent ?? 0,
+                        isLongWindow: false,
                         subtitle: acct.fiveHourResetText.isEmpty ? "Google One / Web" : acct.fiveHourResetText
                     )
                     cleanQuotaRow(
+                        id,
                         title: "Hạn mức 1 tuần",
                         percent: acct.sevenDayPercent ?? 0,
+                        isLongWindow: true,
                         subtitle: acct.sevenDayResetText.isEmpty ? "Google One / Web" : acct.sevenDayResetText
                     )
                 }
@@ -2397,8 +2420,10 @@ struct ControlCenterRootView: View {
                         .font(.caption)
                     }
                     cleanQuotaRow(
+                        id,
                         title: "Hạn mức ngày (\(aiStudioService.requestsToday)/\(aiStudioService.dailyLimit) RPD)",
                         percent: aiStudioService.effectiveUsedPercent,
+                        isLongWindow: false,
                         subtitle: "RPM: \(aiStudioService.requestsLastMinute) · Lỗi 429: \(aiStudioService.rateLimitErrorsToday)"
                     )
                 } else {
@@ -2415,8 +2440,10 @@ struct ControlCenterRootView: View {
                         return "Tự bắt khi chat trên aistudio.google.com"
                     }()
                     cleanQuotaRow(
+                        id,
                         title: rowTitle,
                         percent: aiStudioService.effectiveUsedPercent,
+                        isLongWindow: false,
                         subtitle: subText
                     )
                     HStack(spacing: 8) {
@@ -2455,8 +2482,10 @@ struct ControlCenterRootView: View {
                 quotaGroupCard(title: chatgptService.email ?? "ChatGPT") {
                     ForEach(chatgptService.windows) { w in
                         cleanQuotaRow(
+                            id,
                             title: Self.localizedWindowLabel(w.label),
                             percent: w.usedPercent,
+                            isLongWindow: Self.localizedWindowLabel(w.label) != "Phiên 5 giờ",
                             subtitle: w.resetText
                         )
                     }
@@ -2475,13 +2504,17 @@ struct ControlCenterRootView: View {
             let p7 = min(100.0, Double(st.turns7d) * 1.5)
             quotaGroupCard(title: "\(id.displayName) Web") {
                 cleanQuotaRow(
+                    id,
                     title: "Phiên 5 giờ (\(st.turns5h) lượt)",
                     percent: p5,
+                    isLongWindow: false,
                     subtitle: st.statusNote ?? "Tự bắt từ Extension trên web"
                 )
                 cleanQuotaRow(
+                    id,
                     title: "Hạn mức 1 tuần (\(st.turns7d) lượt)",
                     percent: p7,
+                    isLongWindow: true,
                     subtitle: st.lastModel.map { "Model gần nhất: \($0)" } ?? "Web (\(id.displayName))"
                 )
             }
@@ -2843,6 +2876,67 @@ struct ControlCenterRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    // MARK: - Drive Sync Data Options (prompt text + history retention)
+
+    @ViewBuilder
+    private var syncDataOptions: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle("Đồng bộ nội dung prompt", isOn: Binding(
+                get: { syncService.syncPrompts },
+                set: { syncService.setSyncPrompts($0) }
+            ))
+            .font(.caption2.weight(.medium))
+            Text("Tắt thì các lượt đẩy lên Drive sau đó không kèm prompt. Prompt đã đẩy lên trước vẫn còn trên Drive.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Giữ lịch sử trên máy")
+                    .font(.caption2.weight(.medium))
+                Spacer(minLength: 4)
+                Picker("Giữ lịch sử trên máy", selection: Binding(
+                    get: { pendingRetention?.choice ?? syncService.retention },
+                    set: { chooseRetention($0) }
+                )) {
+                    ForEach(SyncRetention.allCases) { Text($0.displayName).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .fixedSize()
+            }
+            if let pending = pendingRetention {
+                Text("Xoá \(pending.deletes) lượt cũ hơn \(pending.choice.displayName) khỏi máy này? Không thể hoàn tác.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("Xoá và áp dụng") {
+                        syncService.setRetention(pending.choice)
+                        pendingRetention = nil
+                    }
+                    Button("Huỷ") { pendingRetention = nil }
+                }
+                .nativeGlassButton()
+                .controlSize(.small)
+            }
+        }
+    }
+
+    /// Applying a retention deletes older history right away, so ask first when there is any.
+    private func chooseRetention(_ choice: SyncRetention) {
+        let deletes = choice.days.map { db.countEvents(olderThanDays: $0) } ?? 0
+        if choice != syncService.retention, deletes > 0 {
+            pendingRetention = (choice, deletes)
+        } else {
+            pendingRetention = nil
+            if choice != syncService.retention { syncService.setRetention(choice) }
+        }
+    }
+
     // MARK: - Unified Control Center Settings Panel (Same Liquid Glass Style)
 
     private var settingsFloatingPanel: some View {
@@ -2997,6 +3091,8 @@ struct ControlCenterRootView: View {
                                 .controlSize(.small)
                             }
                         }
+
+                        syncDataOptions
 
                         DisclosureGroup("OAuth Client ID / Secret", isExpanded: $showSyncCreds) {
                             VStack(alignment: .leading, spacing: 6) {

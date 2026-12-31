@@ -798,6 +798,17 @@ final class UsageDatabase: ObservableObject {
         }
     }
 
+    /// How many events `pruneOldEvents` would delete.
+    func countEvents(olderThanDays: Int) -> Int {
+        guard let db, olderThanDays > 0 else { return 0 }
+        let cutoff = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-Double(olderThanDays) * 86400.0))
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM usage_events WHERE timestamp < ?1", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, cutoff)
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    }
+
     @discardableResult
     func pruneOldEvents(olderThanDays: Int) -> Int {
         guard let db, olderThanDays > 0 else { return 0 }
