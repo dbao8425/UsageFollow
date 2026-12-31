@@ -95,6 +95,32 @@ pub struct ClaudeAccountState {
     last_seven_day_percent: Option<f64>,
 }
 
+#[cfg(feature = "preview")]
+impl ClaudeAccountState {
+    pub fn sample(label: &str, email: &str, enabled: bool) -> Self {
+        let limit = |percent| Some(UsageLimit { utilization: Some(percent), resets_at: None });
+        Self {
+            id: label.to_string(),
+            label: label.to_string(),
+            email: Some(email.to_string()),
+            org_id: None,
+            enabled,
+            loading: false,
+            error: None,
+            last_updated: Some(Local::now()),
+            last_web_sync: None,
+            usage: Some(UsageResponse {
+                five_hour: limit(16.0),
+                seven_day: limit(7.0),
+                seven_day_opus: limit(82.0),
+                seven_day_sonnet: None,
+            }),
+            last_five_hour_percent: None,
+            last_seven_day_percent: None,
+        }
+    }
+}
+
 impl ClaudeAccountState {
     fn from_record(rec: AccountRecord) -> Self {
         Self {

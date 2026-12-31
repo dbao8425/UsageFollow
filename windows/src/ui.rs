@@ -515,7 +515,8 @@ fn read_snapshot(
         ),
     };
 
-    Snapshot {
+    #[allow(unused_mut)]
+    let mut snapshot = Snapshot {
         claude_accounts,
         claude_code,
         claude_turns_5h,
@@ -533,7 +534,17 @@ fn read_snapshot(
         surface_7d,
         history,
         overview_stats,
-    }
+    };
+    #[cfg(feature = "preview")]
+    crate::preview::fill_accounts(
+        &mut snapshot.claude_accounts,
+        &mut snapshot.agy,
+        &mut snapshot.agy_saved_accounts,
+        &mut snapshot.gemini,
+        &mut snapshot.chatgpt,
+        &mut snapshot.aistudio,
+    );
+    snapshot
 }
 
 #[derive(Clone)]
@@ -1104,6 +1115,9 @@ impl Component for MainWindow {
                 }
             }
             WinMsg::ToggleClaudeAccount(id, enabled) => {
+                if self.snapshot.claude_accounts.iter().any(|a| a.id == id && a.enabled == enabled) {
+                    return;
+                }
                 self.services.claude.toggle_account(&id, enabled);
                 if enabled {
                     self.trigger_refresh(context);
@@ -1352,6 +1366,9 @@ impl Component for MainWindow {
                 }));
             }
             WinMsg::ToggleGeminiAccount(id, enabled) => {
+                if self.snapshot.gemini.accounts.iter().any(|a| a.id == id && a.enabled == enabled) {
+                    return;
+                }
                 self.services.gemini.toggle_account(&id, enabled);
                 if enabled {
                     self.trigger_refresh(context);
@@ -1663,6 +1680,93 @@ fn setting_row(label: &str, subtitle: &str, control: impl Into<View>) -> View {
                 .content(control),
         ))
         .into()
+}
+
+/// Read-only line: label and detail on the left, a value on the right.
+fn info_row(label: &str, detail: &str, value: &str) -> View {
+    setting_row(label, detail, home_ui::dim(value, 12.0))
+}
+
+/// An account with its on/off switch and remove button.
+fn account_row(
+    label: &str,
+    subtitle: &str,
+    tracking: Option<(bool, Callback<bool>)>,
+    on_remove: Option<Callback<()>>,
+) -> View {
+    let mut controls: Vec<View> = Vec::new();
+    if let Some((is_on, on_toggled)) = tracking {
+        controls.push(toggle(&format!("Theo dõi {label}"), is_on, on_toggled));
+    }
+    if let Some(on_remove) = on_remove {
+        controls.push(home_ui::icon_button("\u{E74D}", &format!("Xoá {label}"), on_remove));
+    }
+    setting_row(
+        label,
+        subtitle,
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .children(controls),
+    )
+}
+
+fn rows_card(rows: Vec<View>) -> View {
+    home_ui::card(StackPanel::new().spacing(12.0).children(rows)).into()
+}
+
+fn expander(title: &str, is_expanded: bool, rows: Vec<View>) -> View {
+    Expander::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        .is_expanded(is_expanded)
+        .header(title)
+        .content(StackPanel::new().spacing(10.0).children(rows))
+        .into()
+}
+
+fn wide_button(label: &str, is_primary: bool) -> Button {
+    let button = Button::new()
+        .content(label)
+        .horizontal_alignment(HorizontalAlignment::Stretch);
+    if is_primary { button.style(ButtonStyle::Accent) } else { button }
+}
+
+fn field_with_button(field: PasswordBox, button: Button) -> View {
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(home_ui::GAP)
+        .children((field, button.grid_column(1)))
+        .into()
+}
+
+fn note(text: &str) -> View {
+    home_ui::dim(text, 12.0).text_wrapping(TextWrapping::Wrap).into()
+}
+
+fn notice_bar(notice: &Option<(bool, String)>) -> Option<View> {
+    let (is_error, message) = notice.as_ref()?;
+    let severity = if *is_error { InfoBarSeverity::Error } else { InfoBarSeverity::Success };
+    Some(
+        InfoBar::new()
+            .severity(severity)
+            .is_open(true)
+            .is_closable(false)
+            .message(message)
+            .into(),
+    )
+}
+
+fn updated_text(time: Option<chrono::DateTime<chrono::Local>>, fallback: &str) -> String {
+    time.map_or_else(|| fallback.to_string(), |t| format!("Cập nhật {}", t.format("%H:%M")))
+}
+
+/// Account name on the first line (when known), status on the second.
+fn two_lines(first: Option<&str>, second: &str) -> String {
+    match first.filter(|f| !f.trim().is_empty()) {
+        Some(first) => format!("{first}\n{second}"),
+        None => second.to_string(),
+    }
 }
 
 fn toggle(name: &str, is_on: bool, on_toggled: Callback<bool>) -> View {
@@ -2155,14 +2259,11 @@ impl MainWindow {
         };
         if !account_sections.is_empty() {
             out.push(
-                Expander::new()
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                    .is_expanded(!quota.has_data())
-                    .header("Tài khoản và kết nối")
-                    .content(StackPanel::new().spacing(10.0).children(account_sections))
+                home_ui::strong("Tài khoản và kết nối", 14.0)
+                    .margin(Thickness::new(2.0, 8.0, 0.0, 0.0))
                     .into(),
             );
+            out.extend(account_sections);
         }
         if let Some(url) = id.web_url() {
             if let Ok(link) = HyperlinkButton::new().navigate_uri(url) {
@@ -2345,1218 +2446,526 @@ fn page_frame(header: View, body: Vec<View>, footer: Option<(String, Vec<View>)>
 }
 
 impl MainWindow {
+    /// Accounts and connections of a provider: one card per account, then collapsed extras.
     fn build_claude_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out = Vec::new();
-
-        if let Some((is_err, msg)) = &self.claude_notice {
-            out.push(
-                InfoBar::new()
-                    .severity(if *is_err {
-                        InfoBarSeverity::Error
-                    } else {
-                        InfoBarSeverity::Success
-                    })
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(msg)
-                    .into(),
-            );
-        }
-
-        if self.snapshot.claude_accounts.is_empty() && !self.snapshot.claude_code.has_logs {
-            out.push(card_border(
-                StackPanel::new().spacing(6.0).children((
-                    section_header("Claude", Color::rgb(217, 119, 87), "Chưa có tài khoản"),
-                    TextBlock::new()
-                        .text("Mở mục 'Thêm tài khoản Claude' bên dưới để đồng bộ 1-Click hoặc dán sessionKey.")
-                        .font_size(12.0)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .foreground(Color::rgb(130, 135, 145)),
-                )),
-            ));
-        }
-
-        // Local Claude Code JSONL summary card (~/.claude/projects, 100% offline)
-        let cc = &self.snapshot.claude_code;
-        if cc.has_logs {
-            let mut cc_items: Vec<View> = Vec::new();
-            cc_items.push(section_header(
-                "Claude Code trên máy này",
-                Color::rgb(217, 119, 87),
-                &format!("{} file · Offline", cc.file_count),
-            ));
-            cc_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        TextBlock::new()
-                            .text(&format!("5 giờ qua ({} lượt)", cc.window_5h.turns))
-                            .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "{} tok (I/O {} · Think {} · Cache {})",
-                                format_tokens(cc.window_5h.total_tokens()),
-                                format_tokens(cc.window_5h.billable_io_tokens()),
-                                format_tokens(cc.window_5h.thinking_tokens),
-                                format_tokens(cc.window_5h.cache_read_tokens),
-                            ))
-                            .font_size(11.0)
-                            .foreground(Color::rgb(130, 135, 145)),
-                    ))
-                    .into(),
-            );
-            cc_items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        TextBlock::new()
-                            .text(&format!("7 ngày qua ({} lượt)", cc.window_7d.turns))
-                            .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "{} tok (I/O {} · Think {} · Cache {})",
-                                format_tokens(cc.window_7d.total_tokens()),
-                                format_tokens(cc.window_7d.billable_io_tokens()),
-                                format_tokens(cc.window_7d.thinking_tokens),
-                                format_tokens(cc.window_7d.cache_read_tokens),
-                            ))
-                            .font_size(11.0)
-                            .foreground(Color::rgb(130, 135, 145)),
-                    ))
-                    .into(),
-            );
-
-            if !cc.model_breakdown_7d.is_empty() {
-                cc_items.push(
-                    TextBlock::new()
-                        .text("Theo Model & Effort (7 ngày):")
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-                for m in &cc.model_breakdown_7d {
-                    cc_items.push(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .column_spacing(8.0)
-                            .children((
-                                TextBlock::new()
-                                    .text(&format!("{} · Effort: {}", m.model, m.effort))
-                                    .font_size(11.5),
-                                TextBlock::new()
-                                    .grid_column(1)
-                                    .text(&format!(
-                                        "{} lượt · {} (Think {})",
-                                        m.turns,
-                                        format_tokens(m.total_tokens),
-                                        format_tokens(m.thinking_tokens),
-                                    ))
-                                    .font_size(11.0)
-                                    .foreground(Color::rgb(130, 135, 145)),
-                            ))
-                            .into(),
-                    );
-                }
-            }
-
-            if !cc.recent_sessions.is_empty() {
-                cc_items.push(
-                    TextBlock::new()
-                        .text("Phiên Claude Code gần đây:")
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-                for s in cc.recent_sessions.iter().take(4) {
-                    let branch_txt = s
-                        .git_branch
-                        .as_deref()
-                        .map(|b| format!(" ({b})"))
-                        .unwrap_or_default();
-                    cc_items.push(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .column_spacing(8.0)
-                            .children((
-                                TextBlock::new()
-                                    .text(&format!("{}{branch_txt}", s.title))
-                                    .font_size(11.5)
-                                    .text_wrapping(TextWrapping::Wrap),
-                                TextBlock::new()
-                                    .grid_column(1)
-                                    .text(&format!(
-                                        "{} · {} · {}",
-                                        s.last_active_display,
-                                        format_tokens(s.total_tokens),
-                                        s.last_effort,
-                                    ))
-                                    .font_size(11.0)
-                                    .foreground(Color::rgb(130, 135, 145)),
-                            ))
-                            .into(),
-                    );
-                }
-            }
-
-            cc_items.push(
-                TextBlock::new()
-                    .text("Đọc trực tiếp từ ~/.claude/projects (khử trùng theo message.id, không gửi dữ liệu ra ngoài). % hạn mức chung cả Mac & Windows lấy từ claude.ai/Extension.")
-                    .font_size(10.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-            out.push(card_border(StackPanel::new().spacing(6.0).children(cc_items)));
-        }
-
+        let mut out: Vec<View> = notice_bar(&self.claude_notice).into_iter().collect();
         for acct in &self.snapshot.claude_accounts {
-            let mut items: Vec<View> = Vec::new();
-            let id_toggle = acct.id.clone();
-            let id_remove = acct.id.clone();
-            let next_enabled = !acct.enabled;
-
-            let updated_txt = if !acct.enabled {
-                "Đã tắt".to_string()
+            let (id, id_remove) = (acct.id.clone(), acct.id.clone());
+            let status = if !acct.enabled {
+                "Đang tắt theo dõi".to_string()
             } else if acct.loading {
-                "Đang tải...".to_string()
+                "Đang tải".to_string()
             } else {
-                acct.last_updated
-                    .map(|t| format!("Cập nhật {}", t.format("%H:%M:%S")))
-                    .unwrap_or_else(|| "Đã kết nối".to_string())
+                updated_text(acct.last_updated, "Đã kết nối")
             };
-
-            let subtitle = match (&acct.email, &acct.org_id) {
-                (Some(e), _) => format!("{e} · {updated_txt}"),
-                (None, Some(o)) => format!("Org: {o} · {updated_txt}"),
-                (None, None) => updated_txt,
-            };
-
-            items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .column_spacing(8.0)
-                    .children((
-                        StackPanel::new().spacing(2.0).children((
-                            TextBlock::new()
-                                .text(&acct.label)
-                                .font_size(13.5)
-                                .font_weight(FontWeight::BOLD)
-                                .foreground(Color::rgb(217, 119, 87)),
-                            TextBlock::new()
-                                .text(&subtitle)
-                                .font_size(11.5)
-                                .foreground(Color::rgb(130, 135, 145)),
-                        )),
-                        StackPanel::new()
-                            .grid_column(1)
-                            .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((
-                                Button::new()
-                                    .content(if acct.enabled { "Tắt" } else { "Bật" })
-                                    .on_click(context.callback(move |_| {
-                                        WinMsg::ToggleClaudeAccount(id_toggle.clone(), next_enabled)
-                                    })),
-                                Button::new()
-                                    .content("Xoá")
-                                    .on_click(context.callback(move |_| {
-                                        WinMsg::RemoveClaudeAccount(id_remove.clone())
-                                    })),
-                            )),
-                    ))
-                    .into(),
-            );
-
-            if let Some(err) = &acct.error {
-                items.push(
-                    InfoBar::new()
-                        .severity(InfoBarSeverity::Error)
-                        .is_open(true)
-                        .is_closable(false)
-                        .message(err)
-                        .into(),
-                );
+            let mut rows = vec![account_row(
+                &acct.label,
+                &two_lines(acct.email.as_deref(), &status),
+                Some((
+                    acct.enabled,
+                    context.callback(move |on| WinMsg::ToggleClaudeAccount(id.clone(), on)),
+                )),
+                Some(context.callback(move |_: ()| WinMsg::RemoveClaudeAccount(id_remove.clone()))),
+            )];
+            push_messages(&mut rows, None, acct.error.as_deref());
+            if let Some(usage) = acct.usage.as_ref().filter(|_| acct.enabled) {
+                for (label, limit) in
+                    [("Tuần, riêng Opus", &usage.seven_day_opus), ("Tuần, riêng Sonnet", &usage.seven_day_sonnet)]
+                {
+                    if let Some(limit) = limit {
+                        rows.push(home_ui::quota_row(
+                            TileId::Claude,
+                            label,
+                            limit.percent(),
+                            &limit.reset_text(),
+                            home_ui::CARD_INNER_WIDTH,
+                        ));
+                    }
+                }
             }
-
-            if !acct.enabled {
-                items.push(
-                    TextBlock::new()
-                        .text("Tài khoản đang tạm tắt theo dõi.")
-                        .font_size(12.0)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-            } else if let Some(u) = &acct.usage {
-                if let Some(fh) = &u.five_hour {
-                    items.push(metric_row("Phiên 5 giờ", fh.percent(), &fh.reset_text()));
-                }
-                if let Some(sd) = &u.seven_day {
-                    items.push(metric_row(
-                        "Hàng tuần (tất cả model)",
-                        sd.percent(),
-                        &sd.reset_text(),
-                    ));
-                }
-                if let Some(op) = &u.seven_day_opus {
-                    items.push(metric_row(
-                        "Hàng tuần - Opus",
-                        op.percent(),
-                        &op.reset_text(),
-                    ));
-                }
-                if let Some(sn) = &u.seven_day_sonnet {
-                    items.push(metric_row(
-                        "Hàng tuần - Sonnet",
-                        sn.percent(),
-                        &sn.reset_text(),
-                    ));
-                }
-            } else {
-                items.push(
-                    TextBlock::new()
-                        .text(if acct.loading {
-                            "Đang tải dữ liệu từ Claude..."
-                        } else {
-                            "Chưa có dữ liệu hạn mức từ Claude."
-                        })
-                        .font_size(12.0)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-            }
-
-            out.push(card_border(StackPanel::new().spacing(8.0).children(items)));
+            out.push(rows_card(rows));
         }
 
-        // Expander: Add Claude Account
-        let expander = Expander::new()
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .is_expanded(self.snapshot.claude_accounts.is_empty())
-            .header("Thêm tài khoản Claude")
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBox::new()
-                        .placeholder_text("Nhãn tài khoản (vd: Cá nhân, Công việc)")
-                        .text(&self.claude_label)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::ClaudeLabelChanged(v.to_string())
+        out.push(expander(
+            "Thêm tài khoản Claude",
+            self.snapshot.claude_accounts.is_empty(),
+            vec![
+                TextBox::new()
+                    .placeholder_text("Tên gợi nhớ, ví dụ: Cá nhân")
+                    .text(&self.claude_label)
+                    .on_text_changed(context.callback(|v: Rc<str>| {
+                        WinMsg::ClaudeLabelChanged(v.to_string())
+                    }))
+                    .into(),
+                wide_button("Lấy từ Claude Desktop", true)
+                    .on_click(context.message(WinMsg::ImportClaudeDesktop))
+                    .into(),
+                wide_button("Lấy từ trình duyệt", false)
+                    .on_click(context.message(WinMsg::ImportClaudeBrowser))
+                    .into(),
+                field_with_button(
+                    PasswordBox::new()
+                        .placeholder_text("Hoặc dán sessionKey")
+                        .password(&self.claude_manual_key)
+                        .on_password_changed(context.callback(|v: Rc<str>| {
+                            WinMsg::ClaudeManualKeyChanged(v.to_string())
                         })),
                     Button::new()
-                        .content("Đồng bộ từ Claude Desktop (1-Click)")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::ImportClaudeDesktop)),
-                    Button::new()
-                        .content("Đồng bộ từ Trình duyệt (Chrome / Edge / Brave)")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::ImportClaudeBrowser)),
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(6.0)
-                        .children((
-                            PasswordBox::new()
-                                .placeholder_text("sessionKey thủ công (sk-ant-sid...)")
-                                .password(&self.claude_manual_key)
-                                .on_password_changed(context.callback(|v: Rc<str>| {
-                                    WinMsg::ClaudeManualKeyChanged(v.to_string())
-                                })),
-                            Button::new()
-                                .grid_column(1)
-                                .content("Lưu")
-                                .on_click(context.message(WinMsg::SaveClaudeManual)),
-                        )),
-                )),
-            );
-        out.push(expander.into());
+                        .content("Lưu")
+                        .on_click(context.message(WinMsg::SaveClaudeManual)),
+                ),
+            ],
+        ));
 
+        // Local Claude Code logs (~/.claude/projects), read offline.
+        let cc = &self.snapshot.claude_code;
+        if cc.has_logs {
+            let mut rows: Vec<View> = Vec::new();
+            for (label, window) in [("5 giờ qua", &cc.window_5h), ("7 ngày qua", &cc.window_7d)] {
+                rows.push(info_row(
+                    label,
+                    &format!(
+                        "Vào/ra {} · Suy nghĩ {} · Cache {}",
+                        format_tokens(window.billable_io_tokens()),
+                        format_tokens(window.thinking_tokens),
+                        format_tokens(window.cache_read_tokens),
+                    ),
+                    &format!("{} lượt", window.turns),
+                ));
+            }
+            if !cc.model_breakdown_7d.is_empty() {
+                rows.push(home_ui::strong("Theo model, 7 ngày", 12.0).into());
+            }
+            for m in &cc.model_breakdown_7d {
+                rows.push(info_row(
+                    &m.model,
+                    &format!("{} · {} token", m.effort, format_tokens(m.total_tokens)),
+                    &format!("{} lượt", m.turns),
+                ));
+            }
+            if !cc.recent_sessions.is_empty() {
+                rows.push(home_ui::strong("Phiên gần đây", 12.0).into());
+            }
+            for session in cc.recent_sessions.iter().take(4) {
+                rows.push(info_row(
+                    &session.title,
+                    &format!(
+                        "{} · {} · {} token",
+                        session.last_active_display,
+                        session.last_effort,
+                        format_tokens(session.total_tokens),
+                    ),
+                    "",
+                ));
+            }
+            out.push(expander("Claude Code trên máy này", false, rows));
+        }
         out
     }
 
     fn build_agy_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out = Vec::new();
-        let agy_opt = self.snapshot.agy.as_ref();
-        let agy_loading = agy_opt.is_some_and(|a| a.loading);
-        let agy_connected = agy_opt.is_some_and(|a| a.connected);
-        let agy_manual = agy_opt.is_some_and(|a| a.manual_configured);
-        let agy_mode = agy_opt.and_then(|a| a.connection_mode.as_deref());
+        let mut out: Vec<View> = notice_bar(&self.agy_notice).into_iter().collect();
+        let agy = self.snapshot.agy.as_ref();
+        let is_loading = self.busy_agy || agy.is_some_and(|a| a.loading);
+        let is_connected = agy.is_some_and(|a| a.connected);
+        let is_manual = agy.is_some_and(|a| a.manual_configured);
+        let plan = agy.and_then(|a| a.plan.as_ref());
 
-        let status = if self.busy_agy || agy_loading {
-            "Đang dò...".to_string()
-        } else if agy_connected {
-            let time_part = agy_opt
-                .and_then(|a| a.last_updated)
-                .map(|t| format!("Cập nhật {}", t.format("%H:%M:%S")))
-                .unwrap_or_else(|| "Đang chạy".to_string());
-            match agy_mode {
-                Some(m) if !m.trim().is_empty() => format!("{time_part} · {m}"),
-                _ => time_part,
+        let status = if is_loading {
+            "Đang dò".to_string()
+        } else if is_connected {
+            let time = updated_text(agy.and_then(|a| a.last_updated), "Đang chạy");
+            match agy.and_then(|a| a.connection_mode.as_deref()).filter(|m| !m.trim().is_empty()) {
+                Some(mode) => format!("{time} · {mode}"),
+                None => time,
             }
         } else {
-            "Ngoại tuyến".to_string()
+            "Mở Antigravity để app tự đọc hạn mức".to_string()
         };
-
-        if let Some((is_err, msg)) = &self.agy_notice {
-            out.push(
-                InfoBar::new()
-                    .severity(if *is_err {
-                        InfoBarSeverity::Error
-                    } else {
-                        InfoBarSeverity::Success
-                    })
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(msg)
-                    .into(),
-            );
-        }
-
-        let mut items: Vec<View> = Vec::new();
-        items.push(section_header("Antigravity", Color::rgb(59, 130, 246), &status));
-
-        if let Some(mode) = agy_mode.filter(|m| agy_connected && !m.trim().is_empty()) {
-            items.push(
-                TextBlock::new()
-                    .text(&format!("Chế độ kết nối: {mode}"))
-                    .font_size(11.5)
-                    .foreground(Color::rgb(59, 130, 246))
-                    .into(),
-            );
-        }
-
-        let turns_5h = agy_opt.map(|a| a.turn_count_5h).unwrap_or(0);
-        let turns_7d = agy_opt.map(|a| a.turn_count_7d).unwrap_or(0);
-        items.push(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    TextBlock::new()
-                        .text("Thống kê lượt sử dụng Antigravity")
-                        .font_size(11.5)
-                        .foreground(Color::rgb(130, 135, 145)),
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(&format!("5h: {turns_5h} lượt · 7 ngày: {turns_7d} lượt"))
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(59, 130, 246)),
-                ))
-                .into(),
+        let who = plan.map(|p| {
+            [p.email.as_deref(), p.plan_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+        let mut rows = vec![info_row(
+            "Antigravity trên máy này",
+            &two_lines(who.as_deref(), &status),
+            "",
+        )];
+        push_messages(
+            &mut rows,
+            agy.and_then(|a| a.quota_note.as_deref()).filter(|_| agy.is_some_and(|a| a.quota_groups.is_empty())),
+            agy.and_then(|a| a.error.as_deref()),
         );
-
-        if let Some(err) = agy_opt.and_then(|a| a.error.as_ref()) {
-            items.push(
-                InfoBar::new()
-                    .severity(InfoBarSeverity::Warning)
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(err)
-                    .into(),
-            );
+        if let Some((available, monthly)) =
+            plan.and_then(|p| p.available_credits.zip(p.monthly_credits)).filter(|(_, m)| *m > 0)
+        {
+            rows.push(home_ui::quota_row(
+                TileId::Antigravity,
+                "Prompt Credits",
+                (monthly - available).max(0) as f64 / monthly as f64 * 100.0,
+                &format!("Còn {available}/{monthly} trong tháng"),
+                home_ui::CARD_INNER_WIDTH,
+            ));
         }
-
-        if let Some(plan) = agy_opt.and_then(|a| a.plan.as_ref()) {
-            let mut parts = Vec::new();
-            if let Some(name) = &plan.plan_name {
-                parts.push(name.as_str());
-            }
-            if let Some(email) = &plan.email {
-                parts.push(email.as_str());
-            }
-            if !parts.is_empty() {
-                items.push(
-                    TextBlock::new()
-                        .text(&parts.join(" · "))
-                        .font_size(12.0)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-            }
-            if let (Some(avail), Some(monthly)) = (plan.available_credits, plan.monthly_credits) {
-                if monthly > 0 {
-                    let used = (monthly - avail).max(0) as f64;
-                    let pct = (used / monthly as f64) * 100.0;
-                    items.push(metric_row(
-                        &format!("Prompt Credits ({avail}/{monthly})"),
-                        pct,
-                        "Chu kỳ tháng",
-                    ));
-                }
-            }
+        if let Some(a) = agy {
+            rows.push(info_row(
+                "Số lượt",
+                "",
+                &format!("5 giờ: {} · 7 ngày: {}", a.turn_count_5h, a.turn_count_7d),
+            ));
         }
-
-        let agy_groups = agy_opt.map(|a| a.quota_groups.as_slice()).unwrap_or(&[]);
-        for g in agy_groups {
-            items.push(
-                TextBlock::new()
-                    .text(&g.name)
-                    .font_size(13.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .into(),
-            );
-            for w in &g.windows {
-                items.push(metric_row(&w.label, w.used_percent, &w.reset_text));
-            }
-        }
-        if agy_groups.is_empty() {
-            if let Some(note) = agy_opt.and_then(|a| a.quota_note.as_ref()) {
-                items.push(
-                    TextBlock::new()
-                        .text(note)
-                        .font_size(11.5)
-                        .foreground(Color::rgb(180, 120, 20))
-                        .text_wrapping(TextWrapping::Wrap)
-                        .into(),
-                );
-            }
-        }
-
-        let agy_models = agy_opt.map(|a| a.models.as_slice()).unwrap_or(&[]);
-        if !agy_models.is_empty() {
-            if agy_groups.is_empty() {
-                for m in agy_models {
-                    let title = if m.effort.is_empty() {
-                        m.label.clone()
-                    } else {
-                        format!("{} · Effort: {}", m.label, m.effort)
-                    };
-                    items.push(metric_row(&title, m.used_percent, &m.reset_text));
-                }
-            } else {
-                let mut model_rows: Vec<View> = Vec::new();
-                for m in agy_models {
-                    let title = if m.effort.is_empty() {
-                        m.label.clone()
-                    } else {
-                        format!("{} · Effort: {}", m.label, m.effort)
-                    };
-                    model_rows.push(metric_row(&title, m.used_percent, &m.reset_text));
-                }
-                let header_label = format!("Chi tiết theo model ({})", agy_models.len());
-                items.push(
-                    Expander::new()
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .is_expanded(false)
-                        .header(header_label.as_str())
-                        .content(StackPanel::new().spacing(8.0).children(model_rows))
-                        .into(),
-                );
-            }
-        } else if agy_groups.is_empty() && agy_opt.and_then(|a| a.error.as_ref()).is_none() {
-            items.push(
-                TextBlock::new()
-                    .text(if self.busy_agy || agy_loading {
-                        "Đang dò tiến trình Antigravity cục bộ..."
-                    } else {
-                        "Tự động đọc hạn mức khi Antigravity IDE/App đang mở."
-                    })
-                    .font_size(12.0)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .into(),
-            );
-        }
-
-        items.push(
+        rows.push(setting_row(
+            "Bắt prompt tự động",
+            "Cài hook cho Antigravity 2.0",
             Button::new()
-                .content("Cài Hook tự động cho Antigravity 2.0")
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_click(context.message(WinMsg::InstallAgyHook))
-                .into(),
-        );
+                .content("Cài hook")
+                .on_click(context.message(WinMsg::InstallAgyHook)),
+        ));
+        out.push(rows_card(rows));
 
-        out.push(card_border(StackPanel::new().spacing(8.0).children(items)));
-
-        // Recent conversations (Antigravity 2.0 ConversationService / ListConversations)
-        let recent_convs = agy_opt
-            .map(|a| a.recent_conversations.as_slice())
-            .unwrap_or(&[]);
-        if !recent_convs.is_empty() {
-            let mut conv_items: Vec<View> = Vec::new();
-            conv_items.push(section_header(
-                "Hội thoại gần đây",
-                Color::rgb(59, 130, 246),
-                &format!("{} hội thoại", recent_convs.len()),
-            ));
-            for conv in recent_convs.iter().take(10) {
-                let model_txt = conv.model.as_deref().unwrap_or("");
-                conv_items.push(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(8.0)
-                        .children((
-                            TextBlock::new()
-                                .text(&conv.title)
-                                .font_size(12.0)
-                                .text_wrapping(TextWrapping::Wrap),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(model_txt)
-                                .font_size(11.0)
-                                .foreground(Color::rgb(130, 135, 145)),
-                        ))
-                        .into(),
-                );
-            }
-            out.push(card_border(StackPanel::new().spacing(6.0).children(conv_items)));
-        }
-
-        // Saved Antigravity accounts list (with Remove button)
         if !self.snapshot.agy_saved_accounts.is_empty() {
-            let mut saved_items: Vec<View> = Vec::new();
-            saved_items.push(section_header(
-                "Tài khoản đã lưu",
-                Color::rgb(130, 135, 145),
-                &format!("{} tài khoản", self.snapshot.agy_saved_accounts.len()),
-            ));
-            for acct in &self.snapshot.agy_saved_accounts {
-                let is_active = agy_opt
-                    .and_then(|a| a.active_account_id.as_deref())
-                    .is_some_and(|id| id == acct.id);
-                let is_cloud = acct.id.starts_with("agy_cloud:");
-                let right = if is_active {
-                    if is_cloud {
-                        "Cloud · Hoạt động"
-                    } else {
-                        "Đang hoạt động"
-                    }
-                } else if is_cloud {
-                    "Cloud (OAuth)"
-                } else {
-                    "Đã lưu"
-                };
-                let left = match &acct.email {
-                    Some(e) if e != &acct.label => format!("{} ({e})", acct.label),
-                    _ => acct.label.clone(),
-                };
-                let id_rm = acct.id.clone();
-                saved_items.push(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                        .column_spacing(8.0)
-                        .children((
-                            TextBlock::new()
-                                .text(&left)
-                                .font_size(12.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .font_weight(if is_active {
-                                    FontWeight::SEMI_BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                }),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(right)
-                                .font_size(11.5)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .foreground(if is_active {
-                                    Color::rgb(22, 163, 74)
-                                } else {
-                                    Color::rgb(130, 135, 145)
-                                }),
-                            Button::new()
-                                .grid_column(2)
-                                .content("Xoá")
-                                .on_click(context.callback(move |_| {
-                                    WinMsg::RemoveAgyAccount(id_rm.clone())
-                                })),
-                        ))
-                        .into(),
-                );
-            }
-            out.push(card_border(StackPanel::new().spacing(6.0).children(saved_items)));
+            let rows = self
+                .snapshot
+                .agy_saved_accounts
+                .iter()
+                .map(|acct| {
+                    let is_active = agy.and_then(|a| a.active_account_id.as_deref()) == Some(acct.id.as_str());
+                    let kind = if acct.id.starts_with("agy_cloud:") { "Đăng nhập Google" } else { "Trên máy này" };
+                    let status = if is_active { format!("{kind} · Đang dùng") } else { kind.to_string() };
+                    let id = acct.id.clone();
+                    account_row(
+                        &acct.label,
+                        &two_lines(acct.email.as_deref().filter(|e| *e != acct.label), &status),
+                        None,
+                        Some(context.callback(move |_: ()| WinMsg::RemoveAgyAccount(id.clone()))),
+                    )
+                })
+                .collect();
+            out.push(rows_card(rows));
         }
 
-        // Antigravity Cloud Mode (OAuth) Expander
-        let cloud_expander = Expander::new()
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .header("Kết nối Antigravity Cloud Mode (OAuth)")
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text("Kết nối trực tiếp cloudcode-pa.googleapis.com (Dual-Fetch) bằng gcloud CLI hoặc OAuth Bearer token.")
-                        .font_size(11.5)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .text_wrapping(TextWrapping::Wrap),
-                    TextBox::new()
-                        .placeholder_text("Nhãn tài khoản Cloud (vd: Work Google)")
-                        .text(&self.agy_cloud_label)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::AgyCloudLabelChanged(v.to_string())
+        if let Some(a) = agy.filter(|a| !a.models.is_empty()) {
+            let rows = a
+                .models
+                .iter()
+                .map(|m| {
+                    let title = if m.effort.is_empty() {
+                        m.label.clone()
+                    } else {
+                        format!("{} · {}", m.label, m.effort)
+                    };
+                    home_ui::quota_row(
+                        TileId::Antigravity,
+                        &title,
+                        m.used_percent,
+                        &m.reset_text,
+                        home_ui::EXPANDER_INNER_WIDTH,
+                    )
+                })
+                .collect();
+            out.push(expander("Hạn mức theo model", a.quota_groups.is_empty(), rows));
+        }
+        if let Some(a) = agy.filter(|a| !a.recent_conversations.is_empty()) {
+            let rows = a
+                .recent_conversations
+                .iter()
+                .take(10)
+                .map(|c| info_row(&c.title, c.model.as_deref().unwrap_or(""), ""))
+                .collect();
+            out.push(expander("Hội thoại gần đây", false, rows));
+        }
+
+        out.push(expander(
+            "Đăng nhập Google khi không mở Antigravity",
+            false,
+            vec![
+                TextBox::new()
+                    .placeholder_text("Tên gợi nhớ, ví dụ: Công việc")
+                    .text(&self.agy_cloud_label)
+                    .on_text_changed(context.callback(|v: Rc<str>| {
+                        WinMsg::AgyCloudLabelChanged(v.to_string())
+                    }))
+                    .into(),
+                wide_button("Đăng nhập Google", true)
+                    .on_click(context.message(WinMsg::LoginAgyOAuth))
+                    .into(),
+                wide_button("Lấy từ gcloud CLI", false)
+                    .on_click(context.message(WinMsg::ImportAgyGcloud))
+                    .into(),
+                field_with_button(
+                    PasswordBox::new()
+                        .placeholder_text("Hoặc dán Bearer token")
+                        .password(&self.agy_cloud_token)
+                        .on_password_changed(context.callback(|v: Rc<str>| {
+                            WinMsg::AgyCloudTokenChanged(v.to_string())
                         })),
                     Button::new()
-                        .content("Đăng nhập Google (OAuth) - khuyên dùng")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::LoginAgyOAuth)),
-                    Button::new()
-                        .content("Import từ gcloud CLI (1-Click)")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::ImportAgyGcloud)),
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(6.0)
-                        .children((
-                            PasswordBox::new()
-                                .placeholder_text("OAuth Bearer Token (ya29....)")
-                                .password(&self.agy_cloud_token)
-                                .on_password_changed(context.callback(|v: Rc<str>| {
-                                    WinMsg::AgyCloudTokenChanged(v.to_string())
-                                })),
-                            Button::new()
-                                .grid_column(1)
-                                .content("Lưu Cloud Token")
-                                .on_click(context.message(WinMsg::SaveAgyCloudToken)),
-                        )),
-                )),
-            );
-        out.push(cloud_expander.into());
+                        .content("Lưu")
+                        .on_click(context.message(WinMsg::SaveAgyCloudToken)),
+                ),
+            ],
+        ));
 
-        // Manual Port/Token Expander
-        let mut manual_btns: Vec<View> = vec![Button::new()
-            .content("Lưu cấu hình")
+        let mut buttons: Vec<View> = vec![Button::new()
+            .content("Lưu")
             .on_click(context.message(WinMsg::SaveAgyManual))
             .into()];
-        if agy_manual {
-            manual_btns.push(
+        if is_manual {
+            buttons.push(
                 Button::new()
                     .content("Dùng tự động")
                     .on_click(context.message(WinMsg::ClearAgyManual))
                     .into(),
             );
         }
-
-        let expander = Expander::new()
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .header(if agy_manual {
-                "Cấu hình cổng & CSRF Token thủ công (Đang dùng)"
-            } else {
-                "Cấu hình cổng & CSRF Token thủ công"
-            })
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBox::new()
-                        .placeholder_text("Port (vd: 42100)")
-                        .text(&self.agy_port)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::AgyPortChanged(v.to_string())
-                        })),
-                    PasswordBox::new()
-                        .placeholder_text("CSRF Token")
-                        .password(&self.agy_token)
-                        .on_password_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::AgyTokenChanged(v.to_string())
-                        })),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .children(manual_btns),
-                )),
-            );
-        out.push(expander.into());
-
+        out.push(expander(
+            if is_manual { "Kết nối thủ công (đang dùng)" } else { "Kết nối thủ công" },
+            false,
+            vec![
+                TextBox::new()
+                    .placeholder_text("Cổng, ví dụ: 42100")
+                    .text(&self.agy_port)
+                    .on_text_changed(context.callback(|v: Rc<str>| WinMsg::AgyPortChanged(v.to_string())))
+                    .into(),
+                PasswordBox::new()
+                    .placeholder_text("CSRF Token")
+                    .password(&self.agy_token)
+                    .on_password_changed(context.callback(|v: Rc<str>| WinMsg::AgyTokenChanged(v.to_string())))
+                    .into(),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(home_ui::GAP)
+                    .children(buttons)
+                    .into(),
+            ],
+        ));
         out
     }
 
     fn build_chatgpt_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out = Vec::new();
+        let mut out: Vec<View> = notice_bar(&self.chatgpt_notice).into_iter().collect();
         let st = &self.snapshot.chatgpt;
-
-        if let Some((is_err, msg)) = &self.chatgpt_notice {
-            out.push(
-                InfoBar::new()
-                    .severity(if *is_err {
-                        InfoBarSeverity::Error
-                    } else {
-                        InfoBarSeverity::Success
-                    })
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(msg)
-                    .into(),
-            );
-        }
-
         let status = if self.busy_chatgpt || st.loading {
-            "Đang đọc...".to_string()
+            "Đang đọc".to_string()
         } else if st.signed_in {
-            match st.last_updated {
-                Some(t) => format!("Cập nhật {}", t.format("%H:%M:%S")),
-                None => "Đã đăng nhập".to_string(),
-            }
+            updated_text(st.last_updated, "Đã đăng nhập")
         } else {
             "Chưa đăng nhập".to_string()
         };
-
-        let mut items: Vec<View> = Vec::new();
-        items.push(section_header("ChatGPT", Color::rgb(16, 163, 127), &status));
-
-        let mut ident: Vec<String> = Vec::new();
-        if let Some(p) = &st.plan {
-            ident.push(p.clone());
-        }
-        if let Some(e) = &st.email {
-            ident.push(e.clone());
-        }
-        if !ident.is_empty() {
-            items.push(
-                TextBlock::new()
-                    .text(&ident.join(" · "))
-                    .font_size(12.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .into(),
-            );
-        }
-
-        if let Some(err) = &st.error {
-            items.push(
-                InfoBar::new()
-                    .severity(InfoBarSeverity::Warning)
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(err)
-                    .into(),
-            );
-        }
-
-        for w in &st.windows {
-            items.push(metric_row(&w.label, w.used_percent, &w.reset_text));
-        }
-
-        if !st.signed_in {
-            items.push(
-                TextBlock::new()
-                    .text("Đăng nhập bằng tài khoản ChatGPT để đọc hạn mức 5h và hàng tuần. Token được mã hoá DPAPI trên máy này. Lưu ý: dùng OAuth client của Codex CLI (không chính thức).")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-
-        items.push(
+        let status = match st.plan.as_deref() {
+            Some(plan) if st.signed_in => format!("Gói {plan} · {status}"),
+            _ => status,
+        };
+        let button = if st.signed_in {
             Button::new()
-                .content(if st.signed_in {
-                    "Đăng nhập lại ChatGPT (OAuth)"
-                } else {
-                    "Đăng nhập ChatGPT (OAuth)"
-                })
-                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content("Đăng xuất")
+                .on_click(context.message(WinMsg::LogoutChatGpt))
+        } else {
+            Button::new()
+                .style(ButtonStyle::Accent)
+                .content("Đăng nhập")
                 .on_click(context.message(WinMsg::LoginChatGpt))
-                .into(),
-        );
-        if st.signed_in {
-            items.push(
+        };
+        let mut rows = vec![setting_row(
+            "Tài khoản ChatGPT",
+            &two_lines(st.email.as_deref(), &status),
+            button,
+        )];
+        push_messages(&mut rows, None, st.error.as_deref());
+        if st.signed_in && st.error.is_some() {
+            rows.push(
                 Button::new()
-                    .content("Đăng xuất ChatGPT")
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(WinMsg::LogoutChatGpt))
+                    .content("Đăng nhập lại")
+                    .on_click(context.message(WinMsg::LoginChatGpt))
                     .into(),
             );
         }
-
-        out.push(card_border(StackPanel::new().spacing(8.0).children(items)));
+        if !st.signed_in {
+            rows.push(note(
+                "Dùng cách đăng nhập của Codex CLI, không phải kênh chính thức cho app khác. Phiên đăng nhập được mã hoá trên máy này.",
+            ));
+        }
+        out.push(rows_card(rows));
         out
     }
 
     fn build_gemini_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out = Vec::new();
-
-        out.push(
-            InfoBar::new()
-                .severity(InfoBarSeverity::Informational)
-                .is_open(true)
-                .is_closable(false)
-                .title("Quota Pool riêng biệt")
-                .message("Gemini sử dụng quota pool hoàn toàn độc lập với Antigravity (Google One / Gemini Web & Gemini API).")
-                .into(),
-        );
-
-        let receiver_listening = crate::ingest_server::is_listening();
-        let receiver_status = if receiver_listening {
-            "127.0.0.1:47821 — Đang lắng nghe"
-        } else {
-            "Cổng 47821 chưa mở"
-        };
-        out.push(card_border(
-            StackPanel::new().spacing(8.0).children((
-                section_header(
-                    "Extension trình duyệt",
-                    if receiver_listening {
-                        Color::rgb(22, 163, 74)
-                    } else {
-                        Color::rgb(217, 119, 6)
-                    },
-                    receiver_status,
-                ),
-                TextBlock::new()
-                    .text("Cài Extension để tự động ghi nhận prompt, model & cảnh báo giới hạn từ gemini.google.com:")
-                    .font_size(12.0)
-                    .text_wrapping(TextWrapping::Wrap),
-                TextBlock::new()
-                    .text("1. Mở chrome://extensions (hoặc edge://extensions) và bật Developer mode.\n2. Chọn Load unpacked → chọn thư mục extension vừa mở.")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap),
-                Button::new()
-                    .content("Mở thư mục Extension (Chrome/Edge)")
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(WinMsg::OpenExtensionFolder)),
-            )),
-        ));
-
-        if let Some((is_err, msg)) = &self.gemini_notice {
-            out.push(
-                InfoBar::new()
-                    .severity(if *is_err {
-                        InfoBarSeverity::Error
-                    } else {
-                        InfoBarSeverity::Success
-                    })
-                    .is_open(true)
-                    .is_closable(false)
-                    .message(msg)
-                    .into(),
-            );
-        }
-
-        if self.snapshot.gemini.accounts.is_empty() {
-            out.push(card_border(
-                StackPanel::new().spacing(6.0).children((
-                    section_header("Gemini", Color::rgb(16, 185, 129), "Chưa có tài khoản"),
-                    TextBlock::new()
-                        .text("Gửi 1 prompt trên gemini.google.com sau khi cài Extension để tự động tạo tài khoản, hoặc thêm API Key bên dưới.")
-                        .font_size(12.0)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .foreground(Color::rgb(130, 135, 145)),
-                )),
-            ));
-        }
-
+        let mut out: Vec<View> = notice_bar(&self.gemini_notice).into_iter().collect();
         for acct in &self.snapshot.gemini.accounts {
-            let mut items: Vec<View> = Vec::new();
-            let id_toggle = acct.id.clone();
-            let id_remove = acct.id.clone();
-            let next_enabled = !acct.enabled;
-
-            let status_txt = if !acct.enabled {
-                "Đã tắt".to_string()
+            let (id, id_remove) = (acct.id.clone(), acct.id.clone());
+            let status = if !acct.enabled {
+                "Đang tắt theo dõi"
             } else if acct.loading {
-                "Đang xác thực...".to_string()
-            } else if acct.verified {
-                format!("API đã xác thực · {} models", acct.models.len())
+                "Đang kiểm tra API Key"
+            } else if acct.has_api_key && !acct.verified {
+                "API Key chưa dùng được"
             } else if acct.has_api_key {
-                "Chưa xác thực API".to_string()
+                "Gemini Web và API Key"
             } else {
-                "Gemini Web / Google One".to_string()
+                "Gemini Web"
             };
-
-            let sub = match &acct.email {
-                Some(e) => format!("{e} · {status_txt}"),
-                None => status_txt,
-            };
-
-            items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .column_spacing(8.0)
-                    .children((
-                        StackPanel::new().spacing(2.0).children((
-                            TextBlock::new()
-                                .text(&acct.label)
-                                .font_size(13.5)
-                                .font_weight(FontWeight::BOLD)
-                                .foreground(Color::rgb(16, 185, 129)),
-                            TextBlock::new()
-                                .text(&sub)
-                                .font_size(11.5)
-                                .foreground(Color::rgb(130, 135, 145)),
-                        )),
-                        StackPanel::new()
-                            .grid_column(1)
-                            .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((
-                                Button::new()
-                                    .content(if acct.enabled { "Tắt" } else { "Bật" })
-                                    .on_click(context.callback(move |_| {
-                                        WinMsg::ToggleGeminiAccount(id_toggle.clone(), next_enabled)
-                                    })),
-                                Button::new()
-                                    .content("Xoá")
-                                    .on_click(context.callback(move |_| {
-                                        WinMsg::RemoveGeminiAccount(id_remove.clone())
-                                    })),
-                            )),
-                    ))
-                    .into(),
-            );
-
-            if let Some(warn) = &acct.limit_warning {
-                items.push(
+            let mut rows = vec![account_row(
+                &acct.label,
+                &two_lines(acct.email.as_deref(), status),
+                Some((
+                    acct.enabled,
+                    context.callback(move |on| WinMsg::ToggleGeminiAccount(id.clone(), on)),
+                )),
+                Some(context.callback(move |_: ()| WinMsg::RemoveGeminiAccount(id_remove.clone()))),
+            )];
+            if let Some(warning) = &acct.limit_warning {
+                rows.push(
                     InfoBar::new()
                         .severity(InfoBarSeverity::Warning)
                         .is_open(true)
                         .is_closable(false)
-                        .title("Cảnh báo giới hạn Google One")
-                        .message(warn)
+                        .message(warning)
                         .into(),
                 );
             }
-
-            if let Some(err) = &acct.error {
-                items.push(
-                    InfoBar::new()
-                        .severity(InfoBarSeverity::Error)
-                        .is_open(true)
-                        .is_closable(false)
-                        .message(err)
-                        .into(),
-                );
-            }
-
-            if let Some(p5) = acct.five_hour_percent {
-                let reset_5h = if acct.five_hour_reset_text.is_empty() {
-                    format!("{} prompt trong 5h", acct.prompt_count_5h)
-                } else {
-                    format!("{} · {} prompt", acct.five_hour_reset_text, acct.prompt_count_5h)
-                };
-                items.push(metric_row("Phiên 5 giờ", p5, &reset_5h));
-            }
-            if let Some(p7) = acct.seven_day_percent {
-                let reset_7d = if acct.seven_day_reset_text.is_empty() {
-                    format!("{} prompt trong 7 ngày", acct.prompt_count_7d)
-                } else {
-                    format!("{} · {} prompt", acct.seven_day_reset_text, acct.prompt_count_7d)
-                };
-                items.push(metric_row("Hàng tuần (7 ngày)", p7, &reset_7d));
-            }
-
-            let last_info = match (&acct.last_model, &acct.last_effort) {
-                (Some(m), Some(ef)) => format!("Model gần nhất: {m} · Effort: {ef}"),
-                (Some(m), None) => format!("Model gần nhất: {m}"),
-                _ => "Chưa có prompt web nào được ghi nhận".to_string(),
+            push_messages(&mut rows, None, acct.error.as_deref());
+            let last = match (&acct.last_model, &acct.last_effort) {
+                (Some(model), Some(effort)) => format!("Gần nhất: {model} · {effort}"),
+                (Some(model), None) => format!("Gần nhất: {model}"),
+                _ => "Chưa ghi nhận prompt nào".to_string(),
             };
-            items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .column_spacing(8.0)
-                    .children((
-                        TextBlock::new()
-                            .text(&last_info)
-                            .font_size(11.5)
-                            .text_wrapping(TextWrapping::Wrap),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&format!(
-                                "5h: {} prompt · 7 ngày: {} prompt",
-                                acct.prompt_count_5h, acct.prompt_count_7d
-                            ))
-                            .font_size(11.5)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .foreground(Color::rgb(16, 185, 129)),
-                    ))
-                    .into(),
-            );
-
+            rows.push(info_row(
+                "Số lượt",
+                &last,
+                &format!("5 giờ: {} · 7 ngày: {}", acct.prompt_count_5h, acct.prompt_count_7d),
+            ));
+            out.push(rows_card(rows));
             if acct.enabled && !acct.models.is_empty() {
-                items.push(
-                    TextBlock::new()
-                        .text("Models Gemini API khả dụng:")
-                        .font_size(11.5)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .into(),
-                );
-                for m in acct.models.iter().take(12) {
-                    let meta = match (
-                        m.version.as_deref(),
-                        m.input_token_limit,
-                        m.output_token_limit,
-                    ) {
-                        (Some(v), Some(inp), Some(outp)) => {
-                            format!("v{v} · In {inp} / Out {outp}")
-                        }
-                        (Some(v), _, _) => format!("v{v}"),
-                        (None, Some(inp), Some(outp)) => format!("In {inp} / Out {outp}"),
-                        _ => m.id.clone(),
-                    };
-                    items.push(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .column_spacing(8.0)
-                            .children((
-                                TextBlock::new()
-                                    .text(&m.display_name)
-                                    .font_size(12.0),
-                                TextBlock::new()
-                                    .grid_column(1)
-                                    .text(&meta)
-                                    .font_size(11.0)
-                                    .foreground(Color::rgb(130, 135, 145)),
-                            ))
-                            .into(),
-                    );
-                }
+                let rows = acct
+                    .models
+                    .iter()
+                    .take(12)
+                    .map(|m| {
+                        let limits = match (m.input_token_limit, m.output_token_limit) {
+                            (Some(input), Some(output)) => format!("Vào {input} · Ra {output} token"),
+                            _ => m.id.clone(),
+                        };
+                        info_row(&m.display_name, &limits, "")
+                    })
+                    .collect();
+                out.push(expander("Model dùng được qua API", false, rows));
             }
-
-            out.push(card_border(StackPanel::new().spacing(8.0).children(items)));
         }
 
-        // Expander: Add Gemini Account (optional Gemini API Key, collapsed at bottom)
-        let add_expander = Expander::new()
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .is_expanded(false)
-            .header("Thêm tài khoản Gemini / Gemini API Key (tùy chọn)")
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBox::new()
-                        .placeholder_text("Nhãn tài khoản (vd: Gemini Cá nhân)")
-                        .text(&self.gemini_label)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::GeminiLabelChanged(v.to_string())
-                        })),
-                    TextBox::new()
-                        .placeholder_text("Email (tùy chọn)")
-                        .text(&self.gemini_email)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::GeminiEmailChanged(v.to_string())
-                        })),
-                    PasswordBox::new()
-                        .placeholder_text("Gemini API Key (AIza..., tùy chọn)")
-                        .password(&self.gemini_api_key)
-                        .on_password_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::GeminiApiKeyChanged(v.to_string())
-                        })),
-                    Button::new()
-                        .content("Thêm tài khoản Gemini")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::AddGeminiAccount)),
-                )),
-            );
-        out.push(add_expander.into());
+        let is_listening = crate::ingest_server::is_listening();
+        out.push(rows_card(vec![
+            setting_row(
+                "Extension trình duyệt",
+                if is_listening { "Sẵn sàng nhận dữ liệu" } else { "Không mở được cổng 47821" },
+                Button::new()
+                    .content("Mở thư mục")
+                    .on_click(context.message(WinMsg::OpenExtensionFolder)),
+            ),
+            note("Trong chrome://extensions, bật Developer mode, bấm Load unpacked rồi chọn thư mục này. Sau đó gửi một prompt trên gemini.google.com."),
+        ]));
 
+        out.push(expander(
+            "Thêm tài khoản hoặc API Key",
+            false,
+            vec![
+                TextBox::new()
+                    .placeholder_text("Tên gợi nhớ, ví dụ: Cá nhân")
+                    .text(&self.gemini_label)
+                    .on_text_changed(context.callback(|v: Rc<str>| {
+                        WinMsg::GeminiLabelChanged(v.to_string())
+                    }))
+                    .into(),
+                TextBox::new()
+                    .placeholder_text("Email (không bắt buộc)")
+                    .text(&self.gemini_email)
+                    .on_text_changed(context.callback(|v: Rc<str>| {
+                        WinMsg::GeminiEmailChanged(v.to_string())
+                    }))
+                    .into(),
+                PasswordBox::new()
+                    .placeholder_text("Gemini API Key (không bắt buộc)")
+                    .password(&self.gemini_api_key)
+                    .on_password_changed(context.callback(|v: Rc<str>| {
+                        WinMsg::GeminiApiKeyChanged(v.to_string())
+                    }))
+                    .into(),
+                wide_button("Thêm tài khoản", true)
+                    .on_click(context.message(WinMsg::AddGeminiAccount))
+                    .into(),
+            ],
+        ));
         out
     }
 
     fn build_aistudio_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
-        let mut out: Vec<View> = Vec::new();
-        let ais = &self.snapshot.aistudio;
-        let mut ais_items: Vec<View> = Vec::new();
-        ais_items.push(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(8.0)
-                .children((
-                    TextBlock::new()
-                        .text("GOOGLE AI STUDIO (Web & API Key)")
-                        .font_size(12.5)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(Color::rgb(59, 130, 246)),
-                    StackPanel::new()
-                        .grid_column(1)
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .children(if ais.signed_in {
-                            vec![
-                                Button::new()
-                                    .content("Làm mới")
-                                    .on_click(context.message(WinMsg::AiStudioRefresh))
-                                    .into(),
-                                Button::new()
-                                    .content("Đăng xuất")
-                                    .on_click(context.message(WinMsg::AiStudioLogout))
-                                    .into(),
-                            ]
-                        } else {
-                            Vec::new()
-                        }),
-                ))
-                .into(),
-        );
-        ais_items.push(
-            TextBlock::new()
-                .text("Theo dõi riêng Google AI Studio (độc lập với Antigravity): bắt prompt/Rate Limits từ aistudio.google.com và đếm RPD/RPM/429 cho API Key qua Cloud Monitoring.")
-                .font_size(11.0)
-                .foreground(Color::rgb(130, 135, 145))
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
-        );
-        if let Some(ref err) = ais.error {
-            if !err.trim().is_empty() {
-                ais_items.push(
-                    TextBlock::new()
-                        .text(err)
-                        .font_size(11.0)
-                        .foreground(Color::rgb(220, 38, 38))
-                        .text_wrapping(TextWrapping::Wrap)
-                        .into(),
-                );
-            }
-        }
-        if let Some((is_err, ref msg)) = self.aistudio_notice {
-            ais_items.push(
-                TextBlock::new()
-                    .text(msg)
-                    .font_size(11.0)
-                    .foreground(if is_err {
-                        Color::rgb(220, 38, 38)
-                    } else {
-                        Color::rgb(16, 185, 129)
-                    })
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-        if !ais.signed_in {
-            ais_items.push(
-                Button::new()
-                    .content(if self.busy_aistudio {
-                        "Đang chờ đăng nhập Google..."
-                    } else {
-                        "Kết nối Google Cloud (OAuth cho API Key)"
-                    })
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(WinMsg::AiStudioLogin))
-                    .into(),
-            );
+        let mut out: Vec<View> = notice_bar(&self.aistudio_notice).into_iter().collect();
+        let st = &self.snapshot.aistudio;
+
+        let web = match (st.web_rpd_used, st.web_rpd_limit) {
+            (Some(used), Some(limit)) => format!("Hạn mức trong ngày: {used}/{limit}"),
+            _ => "Extension tự ghi khi bạn dùng aistudio.google.com".to_string(),
+        };
+        let mut rows = vec![info_row(
+            "AI Studio Web",
+            &web,
+            &format!("{} lượt / 24 giờ", st.web_prompts_24h),
+        )];
+
+        let status = if self.busy_aistudio {
+            "Đang chờ đăng nhập"
+        } else if !st.signed_in {
+            "Chỉ cần khi bạn gọi Gemini API bằng khoá riêng"
+        } else if st.billing_required {
+            "Free Tier, đếm qua extension"
         } else {
-            let pct = ais.effective_used_percent();
-            let summary = format!(
-                "API 24h: {}/{} RPD ({:.1}%) · RPM: {} · Lỗi 429: {}",
-                ais.requests_today,
-                ais.daily_limit,
-                pct,
-                ais.requests_last_minute,
-                ais.errors_429_today
-            );
-            ais_items.push(
-                TextBlock::new()
-                    .text(&summary)
-                    .font_size(12.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .into(),
-            );
-            ais_items.push(
+            "Đã kết nối"
+        };
+        let button = if st.signed_in {
+            Button::new()
+                .content("Đăng xuất")
+                .on_click(context.message(WinMsg::AiStudioLogout))
+        } else {
+            Button::new()
+                .is_enabled(!self.busy_aistudio)
+                .content("Kết nối")
+                .on_click(context.message(WinMsg::AiStudioLogin))
+        };
+        rows.push(setting_row(
+            "Google Cloud",
+            &two_lines(st.email.as_deref().filter(|_| st.signed_in), status),
+            button,
+        ));
+        push_messages(&mut rows, None, st.error.as_deref().filter(|e| !e.trim().is_empty()));
+        if st.signed_in {
+            if !st.billing_required {
+                rows.push(info_row(
+                    "Gọi API hôm nay",
+                    &format!(
+                        "{} lượt trong phút qua · {} lỗi 429",
+                        st.requests_last_minute, st.errors_429_today
+                    ),
+                    &format!("{}/{}", st.requests_today, st.daily_limit),
+                ));
+            }
+            rows.push(
                 Grid::new()
-                    .columns([GridLength::STAR, GridLength::Pixel(90.0), GridLength::Auto])
-                    .column_spacing(6.0)
+                    .columns([GridLength::STAR, GridLength::Pixel(80.0), GridLength::Auto])
+                    .column_spacing(home_ui::GAP)
                     .children((
                         TextBox::new()
-                            .placeholder_text("GCP Project ID (gen-lang-client-...)")
+                            .automation_name("Project ID")
+                            .placeholder_text("Project ID")
                             .text(&self.aistudio_project)
                             .on_text_changed(context.callback(|v: Rc<str>| {
                                 WinMsg::AiStudioProjectChanged(v.to_string())
                             })),
                         TextBox::new()
                             .grid_column(1)
-                            .placeholder_text("RPD")
+                            .automation_name("Lượt mỗi ngày")
+                            .placeholder_text("Lượt/ngày")
                             .text(&self.aistudio_limit)
                             .on_text_changed(context.callback(|v: Rc<str>| {
                                 WinMsg::AiStudioLimitChanged(v.to_string())
@@ -3569,21 +2978,7 @@ impl MainWindow {
                     .into(),
             );
         }
-        let web_line = match (ais.web_rpd_used, ais.web_rpd_limit) {
-            (Some(u), Some(l)) => format!(
-                "Web AI Studio (24h): {} lượt · Rate Limit Web: {}/{}",
-                ais.web_prompts_24h, u, l
-            ),
-            _ => format!("Web AI Studio (24h): {} lượt", ais.web_prompts_24h),
-        };
-        ais_items.push(
-            TextBlock::new()
-                .text(&web_line)
-                .font_size(11.0)
-                .foreground(Color::rgb(130, 135, 145))
-                .into(),
-        );
-        out.push(card_border(StackPanel::new().spacing(8.0).children(ais_items)));
+        out.push(rows_card(rows));
         out
     }
 
@@ -3952,168 +3347,6 @@ fn format_relative_iso(iso: &str) -> String {
     } else {
         format!("{} ngày trước", secs / 86400)
     }
-}
-
-fn color_for_percent(p: f64) -> Color {
-    if p >= 90.0 {
-        Color::rgb(220, 38, 38)
-    } else if p >= 70.0 {
-        Color::rgb(217, 119, 6)
-    } else {
-        Color::rgb(22, 163, 74)
-    }
-}
-
-fn provider_color(provider: &str) -> Color {
-    match provider {
-        "Claude" => Color::rgb(217, 119, 87),
-        "Antigravity" => Color::rgb(59, 130, 246),
-        "Gemini" => Color::rgb(16, 185, 129),
-        "ChatGPT" => Color::rgb(16, 163, 127),
-        _ => Color::rgb(130, 135, 145),
-    }
-}
-
-fn section_header(title: &str, _color: Color, right_status: &str) -> View {
-    Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .column_spacing(8.0)
-        .children((
-            home_ui::strong(title, 14.0),
-            home_ui::dim(right_status, 12.0)
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center),
-        ))
-        .into()
-}
-
-fn filter_pill(btn: Button, selected: bool) -> View {
-    if selected {
-        btn.style(ButtonStyle::Accent).into()
-    } else {
-        btn.into()
-    }
-}
-
-fn metric_row(title: &str, used_percent: f64, reset_text: &str) -> View {
-    let pct = used_percent.clamp(0.0, 100.0);
-    let rem = (100.0 - pct).max(0.0);
-    let color = color_for_percent(pct);
-
-    StackPanel::new()
-        .spacing(4.0)
-        .children((
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    TextBlock::new()
-                        .text(title)
-                        .font_size(12.5)
-                        .font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(&format!("{pct:.2}%"))
-                        .font_size(12.5)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(color),
-                )),
-            ProgressBar::new()
-                .minimum(0.0)
-                .maximum(100.0)
-                .value(pct)
-                .show_error(pct >= 90.0)
-                .show_paused(pct >= 70.0 && pct < 90.0),
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    TextBlock::new()
-                        .text(reset_text)
-                        .font_size(11.0)
-                        .foreground(Color::rgb(130, 135, 145)),
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(&format!("Còn {rem:.2}%"))
-                        .font_size(11.0)
-                        .foreground(Color::rgb(130, 135, 145)),
-                )),
-        ))
-        .into()
-}
-
-fn compact_event_row(ev: &UsageEvent) -> View {
-    let is_prompt = ev.scope == "Prompt";
-    let (delta_text, delta_col) = if is_prompt {
-        (
-            format!("Prompt · hạn mức {:.2}%", ev.new_percent),
-            Color::rgb(59, 130, 246),
-        )
-    } else if ev.delta_percent > 0.0 {
-        (
-            format!("{:+.2}% → {:.2}%", ev.delta_percent, ev.new_percent),
-            Color::rgb(220, 38, 38),
-        )
-    } else {
-        (
-            format!("{:+.2}% → {:.2}%", ev.delta_percent, ev.new_percent),
-            Color::rgb(22, 163, 74),
-        )
-    };
-    Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-        .column_spacing(8.0)
-        .children((
-            TextBlock::new()
-                .text(&format!("{} · {} ({})", ev.provider, ev.model, ev.surface))
-                .font_size(11.5)
-                .font_weight(FontWeight::SEMI_BOLD),
-            TextBlock::new()
-                .grid_column(1)
-                .text(&delta_text)
-                .font_size(11.5)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .foreground(delta_col),
-            TextBlock::new()
-                .grid_column(2)
-                .text(&ev.time_display)
-                .font_size(11.0)
-                .foreground(Color::rgb(130, 135, 145)),
-        ))
-        .into()
-}
-
-
-fn kpi_tile(title: &str, color: Color, big_value: &str, sub1: &str, sub2: &str) -> Border {
-    Border::new()
-        .corner_radius(8.0)
-        .border_thickness(Thickness::uniform(1.0))
-        .border_brush(Color::argb(40, 128, 128, 128))
-        .background(Color::argb(20, 128, 128, 128))
-        .padding(Thickness::uniform(12.0))
-        .content(
-            StackPanel::new().spacing(3.0).children((
-                TextBlock::new()
-                    .text(title)
-                    .font_size(11.0)
-                    .font_weight(FontWeight::BOLD)
-                    .foreground(color),
-                TextBlock::new()
-                    .text(big_value)
-                    .font_size(18.0)
-                    .font_weight(FontWeight::BOLD),
-                TextBlock::new()
-                    .text(sub1)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145)),
-                TextBlock::new()
-                    .text(sub2)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145)),
-            )),
-        )
-}
-
-fn card_border(content: impl Into<View>) -> View {
-    home_ui::card(content).into()
 }
 
 pub fn run_app(

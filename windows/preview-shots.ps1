@@ -1,9 +1,10 @@
 # Runs the preview build page by page, drives it with real mouse input and captures the popup.
 # Used by windows-preview.yml.
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace Win -Name Mouse -MemberDefinition @'
 
-[DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, int param, System.IntPtr data, uint flags);
 '@
 $shots = Resolve-Path ../shots
 try { Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2 } catch { "resolution: $_" }
@@ -31,6 +32,31 @@ function DragTo($x1, $y1, $x2, $y2, $midShot) {
   if ($midShot) { Shot $midShot }
   Release; Start-Sleep -Milliseconds 700
 }
+function Log($text) { $text | Tee-Object -Append "$shots/run.log" }
+# Clicks a control by its accessible name, scrolling down to it when needed.
+function ClickName($name) {
+  $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $owner = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty), $app.Id
+  foreach ($try in 1..6) {
+    $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $owner)
+    foreach ($window in $windows) {
+      foreach ($item in $window.FindAll('Descendants', $condition)) {
+        $box = $item.Current.BoundingRectangle
+        if (-not $item.Current.IsOffscreen -and $box.Width -gt 0) {
+          Click ([int]($box.X + $box.Width / 2)) ([int]($box.Y + $box.Height / 2)); return
+        }
+      }
+    }
+    Scroll -4
+  }
+  Log "NOT FOUND: $name"
+}
+function Scroll($notches) {
+  MoveTo 1700 800
+  [Win.Mouse]::mouse_event(0x0800, 0, 0, $notches * 120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
+}
+$db = "$env:LOCALAPPDATA/UsageFollow/usage_follow.db"
+function Sql($query) { python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=5); print(c.execute(sys.argv[2]).fetchall()); c.commit()" $db $query }
 function Open($page, $theme) {
   $env:UF_PREVIEW = $page; $env:UF_THEME = $theme
   MoveTo 20 700
@@ -68,6 +94,59 @@ DragTo 1684 402 1780 402 'edit-resize-mid'          # Claude: medium to long, by
 Shot 'edit-resize-end'
 Click 1504 328; Shot 'edit-hide'                    # remove badge of the tile in the corner
 Close 'edit-light'
+
+# Account sections with sample accounts, top and bottom of each page, then without any account.
+$env:UF_ACCOUNTS = '1'
+foreach ($page in 'Claude', 'Antigravity', 'Gemini', 'ChatGPT', 'AI Studio') {
+  Open $page 'light'; Scroll -20; Shot "acc-$page"
+  if ($page -eq 'Antigravity') { ClickName 'Hạn mức theo model'; Shot 'acc-Antigravity-open' }
+  Close "acc-$page"
+}
+Open 'Claude' 'dark'; Scroll -20; Shot 'acc-Claude-dark'; Close 'acc-Claude-dark'
+Remove-Item Env:UF_ACCOUNTS
+Open 'Claude' 'light'; Shot 'empty-Claude'; Close 'empty-Claude'
+
+# Deleting history asks first. One old event is added so that a shorter retention has something to delete.
+Log "old event: $(Sql "insert into usage_events(event_uid,timestamp,time_display,provider,account_id,account_label,surface,model,effort,scope,old_percent,new_percent,delta_percent,remaining_percent) values('old1','2026-06-01T00:00:00+00:00','01/06','Claude','a','a','Web','Opus','High','Prompt',0,0,0,100)")"
+$count = "select count(*) from usage_events"
+Open 'settings' 'light'
+Log "start: $(Sql $count)"
+ClickName 'Giữ lịch sử trên máy'; ClickName '90 ngày'; Shot 'ask-retention'
+Log "asked: $(Sql $count)"
+ClickName 'Huỷ'; Log "cancelled: $(Sql $count) $(Sql "select value from sync_state where key='sync_retention'")"
+ClickName 'Giữ lịch sử trên máy'; ClickName '90 ngày'; ClickName 'Xoá'; Shot 'ask-retention-done'
+Log "confirmed: $(Sql $count) $(Sql "select value from sync_state where key='sync_retention'")"
+Close 'ask-retention'
+Open 'history' 'light'
+ClickName 'Xoá lịch sử'; Shot 'ask-history'; ClickName 'Huỷ'; Log "history cancelled: $(Sql $count)"
+ClickName 'Xoá lịch sử'; ClickName 'Xoá'; Shot 'ask-history-done'; Log "history confirmed: $(Sql $count)"
+Close 'ask-history'
+
+# Display scale 125% and 150% (steps above the recommended scale).
+$env:UF_ACCOUNTS = '1'
+foreach ($step in 1, 2) {
+  $percent = 100 + 25 * $step
+  [Win.Mouse]::SystemParametersInfo(0x9F, $step, [IntPtr]::Zero, 1) | Out-Null; Start-Sleep 4
+  foreach ($page in 'home', 'edit', 'settings', 'Claude') { Open $page 'light'; Shot "dpi$percent-$page"; Close "dpi$percent-$page" }
+}
+[Win.Mouse]::SystemParametersInfo(0x9F, 0, [IntPtr]::Zero, 1) | Out-Null; Start-Sleep 4
+Remove-Item Env:UF_ACCOUNTS
+
+# Installer: install silently, start the installed app, check it answers, uninstall.
+$setup = Get-ChildItem dist/UsageFollow_Setup_preview.exe -ErrorAction SilentlyContinue
+if ($setup) {
+  $install = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -PassThru -Wait
+  $exe = "$env:LOCALAPPDATA/Programs/UsageFollow/UsageFollow.exe"
+  Log "installer exit=$($install.ExitCode) installed=$(Test-Path $exe) extension=$(Test-Path "$env:LOCALAPPDATA/Programs/UsageFollow/extension/manifest.json")"
+  if (Test-Path $exe) {
+    Get-Process UsageFollow -ErrorAction SilentlyContinue | Stop-Process -Force
+    $app = Start-Process $exe -PassThru; Start-Sleep 8
+    try { Log "health: $((Invoke-WebRequest http://127.0.0.1:47821/api/health -TimeoutSec 3).Content)" } catch { Log "health: $_" }
+    Shot 'installed'; Close 'installed'
+    $remove = Start-Process "$env:LOCALAPPDATA/Programs/UsageFollow/unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru -Wait
+    Start-Sleep 3; Log "uninstall exit=$($remove.ExitCode) left=$(Test-Path $exe)"
+  }
+} else { Log 'no installer' }
 
 Get-Content "$env:LOCALAPPDATA/UsageFollow/UsageFollow.log" -ErrorAction SilentlyContinue | Select-Object -Last 30 | Set-Content "$shots/app.log"
 Remove-Item "$shots/preview.exe" -Force -ErrorAction SilentlyContinue

@@ -23,6 +23,9 @@ pub const CELL_HEIGHT: f64 = 84.0;
 pub const BADGE_OVERHANG: f64 = 7.0;
 /// Left plus right border of a tile or card.
 const BORDERS: f64 = 2.0;
+/// Width available to a bar inside a card, and inside an expander.
+pub const CARD_INNER_WIDTH: f64 = CONTENT_WIDTH - BORDERS - 14.0 * 2.0;
+pub const EXPANDER_INNER_WIDTH: f64 = CONTENT_WIDTH - BORDERS - 16.0 * 2.0;
 
 /// Pixel position of a cell.
 pub fn cell_origin(col: i32, row: i32) -> (f64, f64) {
@@ -645,23 +648,34 @@ pub fn quota_cards(id: TileId, quota: &ToolQuota) -> Vec<View> {
                 rows.push(strong(&g.title, 14.0).into());
             }
             for w in &g.windows {
-                let value = strong(&percent_text(w.percent), 14.0).grid_column(1);
-                let mut lines: Vec<View> = vec![
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .children((
-                            text(&w.long_label(), 14.0),
-                            if w.percent >= 80.0 { value.foreground(ALERT) } else { value },
-                        ))
-                        .into(),
-                    bar(id, w, CONTENT_WIDTH - BORDERS - 14.0 * 2.0),
-                ];
-                if !w.reset.trim().is_empty() {
-                    lines.push(dim(&w.reset, 12.0).into());
-                }
-                rows.push(StackPanel::new().spacing(5.0).children(lines).into());
+                rows.push(window_row(id, &w.long_label(), w, CARD_INNER_WIDTH));
             }
             card(StackPanel::new().spacing(12.0).children(rows)).into()
         })
         .collect()
+}
+
+/// Label, percentage, bar and reset time of one window.
+fn window_row(id: TileId, label: &str, w: &QuotaWindow, width: f64) -> View {
+    let value = strong(&percent_text(w.percent), 14.0).grid_column(1);
+    let mut lines: Vec<View> = vec![
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .children((
+                text(label, 14.0),
+                if w.percent >= 80.0 { value.foreground(ALERT) } else { value },
+            ))
+            .into(),
+        bar(id, w, width),
+    ];
+    if !w.reset.trim().is_empty() {
+        lines.push(dim(&w.reset, 12.0).into());
+    }
+    StackPanel::new().spacing(5.0).children(lines).into()
+}
+
+/// Same row for a limit that is not one of the main windows, such as a single model.
+pub fn quota_row(id: TileId, label: &str, percent: f64, reset: &str, width: f64) -> View {
+    window_row(id, label, &window("", percent, reset.to_string(), true), width)
 }

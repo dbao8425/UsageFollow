@@ -16,7 +16,7 @@ concurrency:
 jobs:
   preview:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: windows
@@ -47,6 +47,16 @@ jobs:
           cargo build --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target/release/UsageFollow.exe ../out/UsageFollow-thu.exe
+
+      - name: Build the installer
+        run: |
+          New-Item -ItemType Directory -Force dist/extension | Out-Null
+          Copy-Item -Force ../out/UsageFollow-thu.exe dist/UsageFollow.exe
+          Copy-Item -Recurse -Force ../extension/* dist/extension/
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/FUsageFollow_Setup_preview" setup.iss
+          exit $LASTEXITCODE
 
       - uses: actions/upload-artifact@v4
         with:
