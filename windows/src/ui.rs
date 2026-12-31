@@ -846,7 +846,7 @@ impl Component for MainWindow {
         let style_timer = context.set_timeout(Duration::from_millis(25), WinMsg::ApplyPopupStyle);
         let focus_timer = context.set_timeout(Duration::from_millis(180), WinMsg::FocusCheckTick);
         let snapshot = read_snapshot(&input.services, HistoryFilter::All, DeviceFilter::AllDevices);
-        let tiles = input
+        let mut tiles = input
             .services
             .db
             .lock()
@@ -854,6 +854,8 @@ impl Component for MainWindow {
             .and_then(|d| d.get_sync_state(LAYOUT_KEY))
             .map(|json| tile_grid::from_json(&json))
             .unwrap_or_else(tile_grid::default_tiles);
+        // Closing the popup while editing leaves empty rows behind.
+        tile_grid::collapse_empty_rows(&mut tiles);
         let popup_height = home_height(&tiles, false);
         let saved_client_id = input.services.sync.get_saved_client_id();
         let saved_device_name = snapshot.sync.device_name.clone();
@@ -2906,7 +2908,7 @@ impl MainWindow {
 
         let web = match (st.web_rpd_used, st.web_rpd_limit) {
             (Some(used), Some(limit)) => format!("Hạn mức trong ngày: {used}/{limit}"),
-            _ => "Extension tự ghi khi bạn dùng aistudio.google.com".to_string(),
+            _ => "Extension tự ghi số lượt".to_string(),
         };
         let mut rows = vec![info_row(
             "AI Studio Web",

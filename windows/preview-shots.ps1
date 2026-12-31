@@ -40,7 +40,9 @@ function ClickName($name) {
   foreach ($try in 1..6) {
     $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $owner)
     foreach ($window in $windows) {
-      foreach ($item in $window.FindAll('Descendants', $condition)) {
+      # Controls before plain labels that share the same name.
+      $items = $window.FindAll('Descendants', $condition) | Sort-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text }
+      foreach ($item in $items) {
         $box = $item.Current.BoundingRectangle
         if (-not $item.Current.IsOffscreen -and $box.Width -gt 0) {
           Click ([int]($box.X + $box.Width / 2)) ([int]($box.Y + $box.Height / 2)); return
