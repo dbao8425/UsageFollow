@@ -9,12 +9,15 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 ### Added
 - **Cỡ thẻ `1×3` và `1×4` cho mọi thẻ AI (macOS)**: AI có một nhóm hạn mức (Claude, ChatGPT, Gemini, AI Studio...) chuyển sang thanh thẳng khi dài hơn 2 ô; Antigravity vẫn dùng vòng tròn, mỗi nhóm (Gemini, Claude & GPT) một vòng.
 - **Lưới Control Center có toạ độ (`TileGrid.swift`)**: đặt thẻ vào ô bất kỳ và chừa ô trống; khi kéo hoặc đổi cỡ, các thẻ khác tự dạt ra theo thời gian thực. Bố cục đã lưu được chuyển sang tự động. Thẻ Hoạt động đổi được `2×2` ↔ `1×4`, hàng nút nhanh di chuyển được.
+- **Chỉnh sửa thẻ (Windows)**: kéo để di chuyển, kéo góc để đổi cỡ, ẩn và thêm thẻ; bố cục được lưu trên máy.
 
 ### Changed
 - **Giao diện sát Control Center hơn (macOS)**: kính xám với chữ trắng ở cả chế độ sáng và tối, lớp mờ phía sau nhoè dần từ mép, bảng chi tiết trong hơn và tự co theo nội dung.
 - **Hiệu ứng mở/đóng thẻ**: thẻ biến hình liên tục thành bảng rồi thu về đúng vị trí, không còn nảy; tôn trọng cài đặt "Giảm chuyển động".
 - **Thanh thông tin** bố cục lại theo kiểu Display/Sound, hiện tiến độ khi tải bản cập nhật và kết quả kiểm tra cập nhật.
 - **Popup Browser Extension** rút gọn còn một màn hình trạng thái đồng bộ: kết nối, lần gửi gần nhất của từng AI, lỗi gửi và yêu cầu tải lại. Xem quota là việc của ứng dụng.
+- **Giao diện Windows mới**: trang chính dạng thẻ với vòng hạn mức như macOS, Antigravity hiện cả hai nhóm Gemini và Claude & GPT, thẻ từ 80% có viền cảnh báo. Mỗi AI có trang riêng gồm hạn mức và prompt gần nhất.
+- **Cài đặt và Lịch sử (Windows)** gọn hơn; app hỏi lại trước khi xoá lịch sử hoặc rút ngắn thời gian lưu.
 
 ### Fixed
 - Chữ bị cắt trên thẻ `1×2` và `% tăng` bị xuống dòng trên thẻ Hoạt động.
