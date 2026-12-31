@@ -872,6 +872,18 @@ impl UsageDatabase {
         changed > 0
     }
 
+    /// How many events `prune_old_events` would delete.
+    pub fn count_old_events(&self, older_than_days: i64) -> usize {
+        let cutoff = (Utc::now() - chrono::Duration::days(older_than_days)).to_rfc3339();
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE timestamp < ?1",
+                params![cutoff],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+    }
+
     pub fn prune_old_events(&self, older_than_days: i64) -> usize {
         if older_than_days <= 0 {
             return 0;

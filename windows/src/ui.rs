@@ -418,6 +418,15 @@ enum HistoryFilter {
 }
 
 impl HistoryFilter {
+    const ALL: [HistoryFilter; 6] = [
+        HistoryFilter::All,
+        HistoryFilter::Claude,
+        HistoryFilter::Antigravity,
+        HistoryFilter::Gemini,
+        HistoryFilter::AiStudio,
+        HistoryFilter::ChatGpt,
+    ];
+
     fn as_provider(self) -> Option<&'static str> {
         match self {
             HistoryFilter::All => None,
@@ -544,7 +553,16 @@ enum WinMsg {
     SnapshotTick,
     ApplyPopupStyle,
     FocusCheckTick,
-    CycleTheme,
+    ThemePicked(Option<usize>),
+    NotificationsSet(bool),
+    SyncPromptsSet(bool),
+    ChannelPicked(Option<usize>),
+    RetentionPicked(Option<usize>),
+    HistoryFilterPicked(Option<usize>),
+    DeviceFilterPicked(Option<usize>),
+    AskDelete(PendingDelete),
+    ConfirmDelete,
+    CancelDelete,
 
     // Claude multi-account & imports
     ClaudeLabelChanged(String),
@@ -630,6 +648,7 @@ struct MainWindow {
     /// Latest events of the provider whose detail page is open.
     detail_events: Vec<UsageEvent>,
     popup_height: f64,
+    pending_delete: Option<PendingDelete>,
     theme: WindowTheme,
     snapshot: Snapshot,
 
@@ -839,6 +858,7 @@ impl Component for MainWindow {
             drag: None,
             detail_events: Vec::new(),
             popup_height,
+            pending_delete: None,
             theme: WindowTheme::System,
             snapshot,
             claude_label: String::new(),
@@ -977,13 +997,71 @@ impl Component for MainWindow {
                 self._focus_timer =
                     context.set_timeout(Duration::from_millis(150), WinMsg::FocusCheckTick);
             }
-            WinMsg::CycleTheme => {
-                self.theme = match self.theme {
-                    WindowTheme::System => WindowTheme::Light,
-                    WindowTheme::Light => WindowTheme::Dark,
-                    WindowTheme::Dark => WindowTheme::System,
+            // Controls also report changes made by the app itself, so only act on a new value.
+            WinMsg::ThemePicked(index) => {
+                self.theme = match index {
+                    Some(1) => WindowTheme::Light,
+                    Some(2) => WindowTheme::Dark,
+                    _ => WindowTheme::System,
                 };
             }
+            WinMsg::NotificationsSet(is_on) => {
+                if is_on != self.snapshot.notifications_enabled {
+                    self.update(WinMsg::ToggleNotifications, context);
+                }
+            }
+            WinMsg::SyncPromptsSet(is_on) => {
+                if is_on != self.snapshot.sync.sync_prompts {
+                    self.update(WinMsg::ToggleSyncPrompts, context);
+                }
+            }
+            WinMsg::ChannelPicked(index) => {
+                let channel = if index == Some(1) { UpdateChannel::Beta } else { UpdateChannel::Stable };
+                if index.is_some() && channel != self.snapshot.updater.channel {
+                    self.update(WinMsg::SetUpdateChannel(channel), context);
+                }
+            }
+            WinMsg::HistoryFilterPicked(index) => {
+                if let Some(&filter) = index.and_then(|i| HistoryFilter::ALL.get(i)) {
+                    if filter != self.history_filter {
+                        self.update(WinMsg::SetHistoryFilter(filter), context);
+                    }
+                }
+            }
+            WinMsg::DeviceFilterPicked(index) => {
+                let filter = if index == Some(1) { DeviceFilter::ThisDevice } else { DeviceFilter::AllDevices };
+                if index.is_some() && filter != self.device_filter {
+                    self.update(WinMsg::SetDeviceFilter(filter), context);
+                }
+            }
+            // A shorter retention deletes older history right away, so ask first when there is any.
+            WinMsg::RetentionPicked(index) => {
+                let Some(&(policy, _)) = index.and_then(|i| RETENTION_CHOICES.get(i)) else {
+                    return;
+                };
+                if policy == self.snapshot.sync.retention {
+                    self.pending_delete = None;
+                    return;
+                }
+                let count = match (policy.days(), self.services.db.lock()) {
+                    (Some(days), Ok(db)) => db.count_old_events(days),
+                    _ => 0,
+                };
+                if count > 0 {
+                    self.pending_delete = Some(PendingDelete::Retention(policy, count));
+                } else {
+                    self.update(WinMsg::SetSyncRetention(policy), context);
+                }
+            }
+            WinMsg::AskDelete(pending) => self.pending_delete = Some(pending),
+            WinMsg::CancelDelete => self.pending_delete = None,
+            WinMsg::ConfirmDelete => match self.pending_delete.take() {
+                Some(PendingDelete::Retention(policy, _)) => {
+                    self.update(WinMsg::SetSyncRetention(policy), context);
+                }
+                Some(PendingDelete::AllHistory) => self.update(WinMsg::ClearHistory, context),
+                None => {}
+            },
             WinMsg::ClaudeLabelChanged(v) => self.claude_label = v,
             WinMsg::ClaudeManualKeyChanged(v) => self.claude_manual_key = v,
             WinMsg::ImportClaudeDesktop => {
@@ -1536,25 +1614,10 @@ impl Component for MainWindow {
             || self.snapshot.sync.syncing
             || self.snapshot.updater.checking
             || self.snapshot.updater.downloading;
-        let theme_label = match self.theme {
-            WindowTheme::System => "Hệ thống",
-            WindowTheme::Light => "Sáng",
-            WindowTheme::Dark => "Tối",
-        };
-
         let sections: Vec<View> = match self.tab {
             ActiveTab::Overview => return self.build_home(input, context, is_loading),
             ActiveTab::History => self.build_history_sections(context),
-            ActiveTab::Settings => {
-                let mut sections = vec![setting_row(
-                    "Giao diện",
-                    Button::new()
-                        .content(theme_label)
-                        .on_click(context.message(WinMsg::CycleTheme)),
-                )];
-                sections.extend(self.build_settings_sections(context));
-                sections
-            }
+            ActiveTab::Settings => self.build_settings_sections(context),
             ActiveTab::Claude
             | ActiveTab::Antigravity
             | ActiveTab::Gemini
@@ -1580,16 +1643,92 @@ fn home_height(tiles: &[Tile], is_editing: bool) -> f64 {
     HEADER_HEIGHT + board + add_buttons + home_ui::PAGE_PADDING + FOOTER_HEIGHT
 }
 
-fn setting_row(label: &str, control: impl Into<View>) -> View {
-    home_ui::card(
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .children((
-                home_ui::text(label, 14.0).vertical_alignment(VerticalAlignment::Center),
-                Border::new().grid_column(1).content(control),
+/// Label with an optional second line on the left, a control on the right.
+fn setting_row(label: &str, subtitle: &str, control: impl Into<View>) -> View {
+    let mut lines: Vec<View> = vec![home_ui::text(label, 14.0).into()];
+    lines.extend(subtitle.lines().map(|line| home_ui::dim(line, 12.0).into()));
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(12.0)
+        .children((
+            StackPanel::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .children(lines),
+            Border::new()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(control),
+        ))
+        .into()
+}
+
+fn toggle(name: &str, is_on: bool, on_toggled: Callback<bool>) -> View {
+    ToggleSwitch::new()
+        .automation_name(name)
+        .is_on(is_on)
+        .on_content("")
+        .off_content("")
+        .min_width(0.0)
+        .on_toggled(on_toggled)
+        .into()
+}
+
+fn push_messages(rows: &mut Vec<View>, status: Option<&str>, error: Option<&str>) {
+    if let Some(error) = error {
+        rows.push(
+            home_ui::text(error, 12.0)
+                .foreground(ThemeBrush::SystemCritical)
+                .text_wrapping(TextWrapping::Wrap)
+                .into(),
+        );
+    } else if let Some(status) = status {
+        rows.push(home_ui::dim(status, 12.0).text_wrapping(TextWrapping::Wrap).into());
+    }
+}
+
+/// One line of the history list.
+fn event_row(ev: &UsageEvent, own_device_id: &str) -> View {
+    let delta = if ev.delta_percent > 0.0 {
+        format!("+{}%", (ev.delta_percent * 100.0).round() / 100.0)
+    } else {
+        String::new()
+    };
+    let mut details = vec![ev.model.as_str(), ev.effort.as_str()];
+    details.retain(|d| !d.trim().is_empty() && *d != ev.provider);
+    let age = format_relative_iso(&ev.timestamp);
+    details.push(&age);
+    if ev.device_id != own_device_id && !ev.device_name.trim().is_empty() {
+        details.push(&ev.device_name);
+    }
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .column_spacing(10.0)
+        .children((
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+                .content(provider_logo_view(&ev.provider, 16.0)),
+            StackPanel::new().grid_column(1).children((
+                home_ui::text(&crate::overview_stats::clean_event_title(ev), 14.0),
+                home_ui::dim(&details.join(" · "), 12.0),
             )),
-    )
-    .into()
+            home_ui::strong(&delta, 14.0).grid_column(2),
+        ))
+        .into()
+}
+
+const RETENTION_CHOICES: [(RetentionPolicy, &str); 3] = [
+    (RetentionPolicy::Days90, "90 ngày"),
+    (RetentionPolicy::Days365, "1 năm"),
+    (RetentionPolicy::All, "Tất cả"),
+];
+
+/// A deletion waiting for the user to confirm.
+#[derive(Clone, Copy)]
+enum PendingDelete {
+    /// The shorter retention and how many events it would delete.
+    Retention(RetentionPolicy, usize),
+    AllHistory,
 }
 
 // Home, tile editing and page frame
@@ -1598,6 +1737,7 @@ impl MainWindow {
         self.tab = tab;
         self.is_editing = false;
         self.drag = None;
+        self.pending_delete = None;
         self.load_detail_events();
         self.fit_popup();
     }
@@ -1687,13 +1827,17 @@ impl MainWindow {
             let (left, top) = home_ui::cell_origin(t.col, t.row);
             let (width, height) = home_ui::tile_size(t);
             let (dx, dy) = (x - left, y - top);
-            let inside = dx >= 0.0 && dy >= 0.0 && dx < width && dy < height;
+            // The remove badge hangs a little over the top left corner.
+            let inside = dx >= -home_ui::BADGE_OVERHANG
+                && dy >= -home_ui::BADGE_OVERHANG
+                && dx < width
+                && dy < height;
             inside.then_some((t.id, dx, dy, width - dx, height - dy))
         });
         let Some((id, from_left, from_top, from_right, from_bottom)) = hit else {
             return;
         };
-        if from_left < 26.0 && from_top < 26.0 {
+        if from_left < 16.0 && from_top < 16.0 {
             tile_grid::hide(&mut self.tiles, id);
             self.save_tiles();
             return;
@@ -2149,7 +2293,7 @@ fn page_frame(header: View, body: Vec<View>, footer: Option<(String, Vec<View>)>
     let padding = home_ui::PAGE_PADDING;
     let mut rows: Vec<View> = vec![
         Border::new()
-            .padding(Thickness::new(padding, 14.0, padding, 14.0))
+            .padding(Thickness::new(padding, 14.0, padding, 14.0 - home_ui::BADGE_OVERHANG))
             .content(header)
             .into(),
         ScrollViewer::new()
@@ -2160,7 +2304,7 @@ fn page_frame(header: View, body: Vec<View>, footer: Option<(String, Vec<View>)>
                     .spacing(home_ui::GAP)
                     .width(home_ui::CONTENT_WIDTH)
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .margin(Thickness::new(0.0, 0.0, 0.0, padding))
+                    .margin(Thickness::new(0.0, home_ui::BADGE_OVERHANG, 0.0, padding))
                     .children(body),
             )
             .into(),
@@ -2219,7 +2363,7 @@ impl MainWindow {
         if self.snapshot.claude_accounts.is_empty() && !self.snapshot.claude_code.has_logs {
             out.push(card_border(
                 StackPanel::new().spacing(6.0).children((
-                    section_header("CLAUDE", Color::rgb(217, 119, 87), "Chưa có tài khoản"),
+                    section_header("Claude", Color::rgb(217, 119, 87), "Chưa có tài khoản"),
                     TextBlock::new()
                         .text("Mở mục 'Thêm tài khoản Claude' bên dưới để đồng bộ 1-Click hoặc dán sessionKey.")
                         .font_size(12.0)
@@ -2234,7 +2378,7 @@ impl MainWindow {
         if cc.has_logs {
             let mut cc_items: Vec<View> = Vec::new();
             cc_items.push(section_header(
-                "CLAUDE CODE · LOG CỤC BỘ (MÁY NÀY)",
+                "Claude Code trên máy này",
                 Color::rgb(217, 119, 87),
                 &format!("{} file · Offline", cc.file_count),
             ));
@@ -2570,7 +2714,7 @@ impl MainWindow {
         }
 
         let mut items: Vec<View> = Vec::new();
-        items.push(section_header("ANTIGRAVITY", Color::rgb(59, 130, 246), &status));
+        items.push(section_header("Antigravity", Color::rgb(59, 130, 246), &status));
 
         if let Some(mode) = agy_mode.filter(|m| agy_connected && !m.trim().is_empty()) {
             items.push(
@@ -2732,7 +2876,7 @@ impl MainWindow {
         if !recent_convs.is_empty() {
             let mut conv_items: Vec<View> = Vec::new();
             conv_items.push(section_header(
-                "HỘI THOẠI ANTIGRAVITY GẦN ĐÂY",
+                "Hội thoại gần đây",
                 Color::rgb(59, 130, 246),
                 &format!("{} hội thoại", recent_convs.len()),
             ));
@@ -2763,7 +2907,7 @@ impl MainWindow {
         if !self.snapshot.agy_saved_accounts.is_empty() {
             let mut saved_items: Vec<View> = Vec::new();
             saved_items.push(section_header(
-                "TÀI KHOẢN ANTIGRAVITY ĐÃ LƯU",
+                "Tài khoản đã lưu",
                 Color::rgb(130, 135, 145),
                 &format!("{} tài khoản", self.snapshot.agy_saved_accounts.len()),
             ));
@@ -2946,7 +3090,7 @@ impl MainWindow {
         };
 
         let mut items: Vec<View> = Vec::new();
-        items.push(section_header("CHATGPT", Color::rgb(16, 163, 127), &status));
+        items.push(section_header("ChatGPT", Color::rgb(16, 163, 127), &status));
 
         let mut ident: Vec<String> = Vec::new();
         if let Some(p) = &st.plan {
@@ -3039,7 +3183,7 @@ impl MainWindow {
         out.push(card_border(
             StackPanel::new().spacing(8.0).children((
                 section_header(
-                    "LOCAL RECEIVER & EXTENSION (CHROME / EDGE)",
+                    "Extension trình duyệt",
                     if receiver_listening {
                         Color::rgb(22, 163, 74)
                     } else {
@@ -3081,7 +3225,7 @@ impl MainWindow {
         if self.snapshot.gemini.accounts.is_empty() {
             out.push(card_border(
                 StackPanel::new().spacing(6.0).children((
-                    section_header("GEMINI", Color::rgb(16, 185, 129), "Chưa có tài khoản"),
+                    section_header("Gemini", Color::rgb(16, 185, 129), "Chưa có tài khoản"),
                     TextBlock::new()
                         .text("Gửi 1 prompt trên gemini.google.com sau khi cài Extension để tự động tạo tài khoản, hoặc thêm API Key bên dưới.")
                         .font_size(12.0)
@@ -3442,113 +3586,8 @@ impl MainWindow {
 
     fn build_history_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
-
-        // Controls card
-        let filter_row = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(6.0)
-            .children((
-                filter_pill(
-                    Button::new()
-                        .content("Tất cả")
-                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::All))),
-                    self.history_filter == HistoryFilter::All,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("Claude")
-                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::Claude))),
-                    self.history_filter == HistoryFilter::Claude,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("Antigravity")
-                        .on_click(
-                            context.message(WinMsg::SetHistoryFilter(HistoryFilter::Antigravity)),
-                        ),
-                    self.history_filter == HistoryFilter::Antigravity,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("Gemini")
-                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::Gemini))),
-                    self.history_filter == HistoryFilter::Gemini,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("AI Studio")
-                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::AiStudio))),
-                    self.history_filter == HistoryFilter::AiStudio,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("ChatGPT")
-                        .on_click(context.message(WinMsg::SetHistoryFilter(HistoryFilter::ChatGpt))),
-                    self.history_filter == HistoryFilter::ChatGpt,
-                ),
-            ));
-
-        let device_filter_row = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(6.0)
-            .children((
-                filter_pill(
-                    Button::new()
-                        .content("Tất cả máy")
-                        .on_click(
-                            context.message(WinMsg::SetDeviceFilter(DeviceFilter::AllDevices)),
-                        ),
-                    self.device_filter == DeviceFilter::AllDevices,
-                ),
-                filter_pill(
-                    Button::new()
-                        .content("Chỉ máy này")
-                        .on_click(
-                            context.message(WinMsg::SetDeviceFilter(DeviceFilter::ThisDevice)),
-                        ),
-                    self.device_filter == DeviceFilter::ThisDevice,
-                ),
-            ));
-
-        let actions_row = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(6.0)
-            .children((
-                Button::new()
-                    .content("Xuất CSV")
-                    .on_click(context.message(WinMsg::ExportCsv)),
-                Button::new()
-                    .content("Mở DB")
-                    .on_click(context.message(WinMsg::OpenDbFolder)),
-                Button::new()
-                    .content("Xoá")
-                    .on_click(context.message(WinMsg::ClearHistory)),
-            ));
-
-        let mut ctrl_items: Vec<View> = vec![
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    TextBlock::new()
-                        .text("LỊCH SỬ TIÊU THỤ")
-                        .font_size(12.0)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .vertical_alignment(VerticalAlignment::Center),
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(&format!("{} sự kiện", self.snapshot.history.len()))
-                        .font_size(11.5)
-                        .foreground(Color::rgb(130, 135, 145)),
-                ))
-                .into(),
-            filter_row.into(),
-            device_filter_row.into(),
-            actions_row.into(),
-        ];
-
         if let Some((is_err, msg)) = &self.history_notice {
-            ctrl_items.push(
+            out.push(
                 InfoBar::new()
                     .severity(if *is_err {
                         InfoBarSeverity::Error
@@ -3562,28 +3601,88 @@ impl MainWindow {
             );
         }
 
-        out.push(card_border(StackPanel::new().spacing(8.0).children(ctrl_items)));
+        let providers: Vec<&str> = HistoryFilter::ALL
+            .iter()
+            .map(|f| f.as_provider().unwrap_or("Tất cả AI"))
+            .collect();
+        let selected = HistoryFilter::ALL.iter().position(|f| *f == self.history_filter);
+        let device = if self.device_filter == DeviceFilter::ThisDevice { 1 } else { 0 };
+        out.push(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(home_ui::GAP)
+                .children((
+                    ComboBox::new()
+                        .automation_name("Lọc theo AI")
+                        .items_source(providers)
+                        .selected_index(selected)
+                        .on_selection_changed(context.callback(WinMsg::HistoryFilterPicked)),
+                    ComboBox::new()
+                        .automation_name("Lọc theo máy")
+                        .items_source(["Tất cả máy", "Chỉ máy này"])
+                        .selected_index(Some(device))
+                        .on_selection_changed(context.callback(WinMsg::DeviceFilterPicked)),
+                ))
+                .into(),
+        );
 
         if self.snapshot.history.is_empty() {
-            out.push(card_border(
-                TextBlock::new()
-                    .text("Chưa có sự kiện nào trong bộ lọc hiện tại.")
-                    .font_size(12.0)
-                    .foreground(Color::rgb(130, 135, 145)),
-            ));
-            return out;
+            out.push(home_ui::card(home_ui::dim("Chưa có lịch sử.", 14.0)).into());
+        } else {
+            let rows: Vec<View> = self
+                .snapshot
+                .history
+                .iter()
+                .take(100)
+                .map(|ev| event_row(ev, &self.snapshot.own_device_id))
+                .collect();
+            out.push(home_ui::card(StackPanel::new().spacing(12.0).children(rows)).into());
         }
 
-        for ev in &self.snapshot.history {
-            out.push(event_card(ev, &self.snapshot.own_device_id));
+        if matches!(self.pending_delete, Some(PendingDelete::AllHistory)) {
+            out.push(self.confirm_delete("Xoá toàn bộ lịch sử trên máy này? Không thể hoàn tác.", context));
         }
-
+        out.push(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(home_ui::GAP)
+                .children((
+                    Button::new()
+                        .content("Xuất CSV")
+                        .on_click(context.message(WinMsg::ExportCsv)),
+                    Button::new()
+                        .content("Xoá lịch sử")
+                        .on_click(context.message(WinMsg::AskDelete(PendingDelete::AllHistory))),
+                ))
+                .into(),
+        );
         out
+    }
+
+    fn confirm_delete(&self, question: &str, context: &mut ViewContext<Self>) -> View {
+        home_ui::card(
+            StackPanel::new().spacing(10.0).children((
+                home_ui::text(question, 14.0).text_wrapping(TextWrapping::Wrap),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(home_ui::GAP)
+                    .children((
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("Xoá")
+                            .on_click(context.message(WinMsg::ConfirmDelete)),
+                        Button::new()
+                            .content("Huỷ")
+                            .on_click(context.message(WinMsg::CancelDelete)),
+                    )),
+            )),
+        )
+        .border_brush(ThemeBrush::SystemCritical)
+        .into()
     }
 
     fn build_settings_sections(&self, context: &mut ViewContext<Self>) -> Vec<View> {
         let mut out = Vec::new();
-
         if let Some((is_err, msg)) = &self.settings_notice {
             out.push(
                 InfoBar::new()
@@ -3599,208 +3698,183 @@ impl MainWindow {
             );
         }
 
-        // 1. Auto-Updater Card
-        let upd = &self.snapshot.updater;
-        let upd_status = if upd.downloading {
-            format!("Đang tải ({:.0}%)", upd.progress)
-        } else if upd.checking {
-            "Đang kiểm tra...".to_string()
-        } else if let Some(ref m) = upd.available {
-            format!("Có bản mới v{}", m.version)
-        } else {
-            format!("Hiện tại: v{}", upd.current_version)
-        };
+        out.push(home_ui::card(setting_row(
+            "Thông báo hạn mức",
+            "Báo ở 80, 90, 95 và 100%",
+            toggle(
+                "Thông báo hạn mức",
+                self.snapshot.notifications_enabled,
+                context.callback(WinMsg::NotificationsSet),
+            ),
+        )).into());
+        out.push(self.build_update_card(context));
+        out.push(self.build_sync_card(context));
 
-        let mut upd_items: Vec<View> = vec![
-            section_header("TỰ ĐỘNG CẬP NHẬT (GITHUB RELEASES)", Color::rgb(59, 130, 246), &upd_status),
+        let theme = match self.theme {
+            WindowTheme::System => 0,
+            WindowTheme::Light => 1,
+            WindowTheme::Dark => 2,
+        };
+        out.push(home_ui::card(StackPanel::new().spacing(12.0).children((
+            setting_row(
+                "Giao diện",
+                "",
+                ComboBox::new()
+                    .automation_name("Giao diện")
+                    .items_source(["Theo Windows", "Sáng", "Tối"])
+                    .selected_index(Some(theme))
+                    .on_selection_changed(context.callback(WinMsg::ThemePicked)),
+            ),
+            setting_row(
+                "Dữ liệu trên máy",
+                "",
+                Button::new()
+                    .content("Mở thư mục")
+                    .on_click(context.message(WinMsg::OpenDbFolder)),
+            ),
+        ))).into());
+        out
+    }
+
+    fn build_update_card(&self, context: &mut ViewContext<Self>) -> View {
+        let upd = &self.snapshot.updater;
+        let status = if upd.downloading {
+            format!("Đang tải {:.0}%", upd.progress)
+        } else if upd.checking {
+            "Đang kiểm tra".to_string()
+        } else if let Some(manifest) = &upd.available {
+            format!("Có bản mới {}", manifest.version)
+        } else {
+            format!("Đang dùng bản {}", upd.current_version)
+        };
+        let channel = if upd.channel == UpdateChannel::Beta { 1 } else { 0 };
+        let mut rows: Vec<View> = vec![setting_row(
+            "Cập nhật",
+            &status,
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(6.0)
+                .spacing(home_ui::GAP)
                 .children((
-                    filter_pill(
-                        Button::new()
-                            .content("Stable")
-                            .on_click(
-                                context.message(WinMsg::SetUpdateChannel(UpdateChannel::Stable)),
-                            ),
-                        upd.channel == UpdateChannel::Stable,
-                    ),
-                    filter_pill(
-                        Button::new()
-                            .content("Beta")
-                            .on_click(
-                                context.message(WinMsg::SetUpdateChannel(UpdateChannel::Beta)),
-                            ),
-                        upd.channel == UpdateChannel::Beta,
-                    ),
+                    ComboBox::new()
+                        .automation_name("Kênh cập nhật")
+                        .items_source(["Stable", "Beta"])
+                        .selected_index(Some(channel))
+                        .on_selection_changed(context.callback(WinMsg::ChannelPicked)),
                     Button::new()
-                        .content("Kiểm tra cập nhật")
+                        .content("Kiểm tra")
                         .on_click(context.message(WinMsg::CheckForUpdates)),
-                ))
-                .into(),
-        ];
-
-        if let Some(ref manifest) = upd.available {
-            let notes = manifest
-                .notes
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Bản cập nhật mới gồm cải tiến hiệu năng và tự động cập nhật Extension.");
-            upd_items.push(
-                TextBlock::new()
-                    .text(&format!("Phiên bản mới: v{}\n{notes}", manifest.version))
-                    .font_size(11.5)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-            if upd.downloading {
-                upd_items.push(
-                    ProgressBar::new()
-                        .minimum(0.0)
-                        .maximum(100.0)
-                        .value(upd.progress)
-                        .into(),
-                );
+                )),
+        )];
+        if let Some(manifest) = &upd.available {
+            if let Some(notes) = manifest.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                rows.push(home_ui::dim(notes, 12.0).text_wrapping(TextWrapping::Wrap).into());
             }
-            upd_items.push(
+            if upd.downloading {
+                rows.push(ProgressBar::new().minimum(0.0).maximum(100.0).value(upd.progress).into());
+            }
+            rows.push(
                 Button::new()
-                    .content("Cập nhật & Khởi động lại")
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .style(ButtonStyle::Accent)
+                    .content("Cập nhật và khởi động lại")
                     .on_click(context.message(WinMsg::InstallUpdate))
                     .into(),
             );
         }
+        push_messages(&mut rows, upd.status_message.as_deref(), upd.error.as_deref());
+        home_ui::card(StackPanel::new().spacing(10.0).children(rows)).into()
+    }
 
-        if let Some(ref msg) = upd.status_message {
-            upd_items.push(
-                TextBlock::new()
-                    .text(msg)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-        if let Some(ref err) = upd.error {
-            upd_items.push(
-                TextBlock::new()
-                    .text(err)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(220, 38, 38))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-        out.push(card_border(StackPanel::new().spacing(8.0).children(upd_items)));
-
-        // 2. Native Notifications Card
-        let notif_on = self.snapshot.notifications_enabled;
-        out.push(card_border(
-            StackPanel::new().spacing(8.0).children((
-                section_header(
-                    "THÔNG BÁO HỆ THỐNG (WINDOWS TOAST)",
-                    Color::rgb(217, 119, 6),
-                    if notif_on { "Đang bật" } else { "Đang tắt" },
-                ),
-                TextBlock::new()
-                    .text("Cảnh báo tự động khi Claude, Antigravity, Gemini hoặc ChatGPT đạt ≥80%, ≥95% hoặc vừa Reset chu kỳ (chống spam theo từng chu kỳ).")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap),
-                filter_pill(
-                    Button::new()
-                        .content(if notif_on {
-                            "Thông báo: Đang bật (Bấm để tắt)"
-                        } else {
-                            "Thông báo: Đang tắt (Bấm để bật)"
-                        })
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::ToggleNotifications)),
-                    notif_on,
-                ),
-            )),
-        ));
-
-        // 3. Google Drive Cloud Sync Card
+    fn build_sync_card(&self, context: &mut ViewContext<Self>) -> View {
         let sync = &self.snapshot.sync;
-        let sync_right = if sync.syncing {
-            "Đang đồng bộ...".to_string()
+        let status = if sync.syncing {
+            "Đang đồng bộ".to_string()
         } else if sync.needs_sign_in_again() {
             "Cần đăng nhập lại".to_string()
-        } else if let Some(t) = sync.last_sync_at {
-            format!("Lần cuối {}", t.format("%H:%M:%S"))
+        } else if let Some(time) = sync.last_sync_at.filter(|_| sync.signed_in) {
+            format!("Đồng bộ lúc {}", time.format("%H:%M"))
         } else if sync.signed_in {
             "Đã kết nối".to_string()
         } else {
             "Chưa đăng nhập".to_string()
         };
-
-        let mut sync_items: Vec<View> = vec![section_header(
-            "ĐỒNG BỘ ĐA THIẾT BỊ (GOOGLE DRIVE)",
-            Color::rgb(16, 185, 129),
-            &sync_right,
-        )];
-
-        if sync.signed_in {
-            let email_label = sync
-                .email
-                .as_deref()
-                .unwrap_or("Tài khoản Google đã kết nối");
-            sync_items.push(
-                TextBlock::new()
-                    .text(&format!(
-                        "Tài khoản: {email_label} · Thư mục My Drive/UsageFollow/"
-                    ))
-                    .font_size(11.5)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-            sync_items.push(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .children((
-                        Button::new()
-                            .content("Đồng bộ ngay")
-                            .on_click(context.message(WinMsg::SyncNow)),
-                        Button::new()
-                            .content("Đăng xuất Google")
-                            .on_click(context.message(WinMsg::LogoutGoogleSync)),
-                    ))
-                    .into(),
-            );
+        let subtitle = match &sync.email {
+            Some(email) => format!("{email}\n{status}"),
+            None => status,
+        };
+        let account_button = if sync.signed_in {
+            Button::new()
+                .content("Đăng xuất")
+                .on_click(context.message(WinMsg::LogoutGoogleSync))
         } else {
-            sync_items.push(
-                TextBlock::new()
-                    .text("Đồng bộ lịch sử tiêu thụ qua My Drive/UsageFollow/ (scope drive.file). Tuyệt đối không tải lên sessionKey hay OAuth token.")
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
+            Button::new()
+                .style(ButtonStyle::Accent)
+                .is_enabled(sync.has_oauth_creds)
+                .content(if sync.needs_sign_in_again() {
+                    "Đăng nhập lại Google"
+                } else {
+                    "Đăng nhập Google"
+                })
+                .on_click(context.message(WinMsg::LoginGoogleSync))
+        };
+        let mut rows: Vec<View> =
+            vec![setting_row("Đồng bộ Google Drive", &subtitle, account_button)];
+        if sync.signed_in {
+            rows.push(
+                Button::new()
+                    .content("Đồng bộ ngay")
+                    .on_click(context.message(WinMsg::SyncNow))
                     .into(),
             );
-            sync_items.push(
-                Button::new()
-                    .content(if sync.has_oauth_creds && sync.needs_sign_in_again() {
-                        "Đăng nhập lại Google"
-                    } else if sync.has_oauth_creds {
-                        "Đăng nhập Google Drive Sync"
-                    } else {
-                        "Đăng nhập Google Drive (cần lưu OAuth bên dưới)"
-                    })
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(WinMsg::LoginGoogleSync))
+        } else if !sync.has_oauth_creds {
+            rows.push(
+                home_ui::dim("Nhập Google OAuth Client bên dưới trước khi đăng nhập.", 12.0)
+                    .text_wrapping(TextWrapping::Wrap)
                     .into(),
             );
         }
+        push_messages(&mut rows, sync.last_status.as_deref(), sync.error.as_deref());
 
-        // Editable device name
-        sync_items.push(
+        rows.push(setting_row(
+            "Đồng bộ nội dung prompt",
+            "Tắt thì chỉ áp dụng cho các lượt sau đó",
+            toggle(
+                "Đồng bộ nội dung prompt",
+                sync.sync_prompts,
+                context.callback(WinMsg::SyncPromptsSet),
+            ),
+        ));
+        let pending = match self.pending_delete {
+            Some(PendingDelete::Retention(policy, count)) => Some((policy, count)),
+            _ => None,
+        };
+        let retention = pending.map_or(sync.retention, |(policy, _)| policy);
+        rows.push(setting_row(
+            "Giữ lịch sử trên máy",
+            "",
+            ComboBox::new()
+                .automation_name("Giữ lịch sử trên máy")
+                .items_source(RETENTION_CHOICES.map(|(_, label)| label))
+                .selected_index(RETENTION_CHOICES.iter().position(|(p, _)| *p == retention))
+                .on_selection_changed(context.callback(WinMsg::RetentionPicked)),
+        ));
+        if let Some((policy, count)) = pending {
+            let label = RETENTION_CHOICES
+                .iter()
+                .find(|(p, _)| *p == policy)
+                .map_or("", |(_, label)| label);
+            rows.push(self.confirm_delete(
+                &format!("Xoá {count} lượt cũ hơn {label} khỏi máy này? Không thể hoàn tác."),
+                context,
+            ));
+        }
+        rows.push(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(6.0)
+                .column_spacing(home_ui::GAP)
                 .children((
                     TextBox::new()
-                        .placeholder_text("Tên thiết bị (vd: PC-Work (Windows))")
+                        .automation_name("Tên máy")
+                        .placeholder_text("Tên máy")
                         .text(&self.sync_device_name)
                         .on_text_changed(context.callback(|v: Rc<str>| {
                             WinMsg::SyncDeviceNameChanged(v.to_string())
@@ -3812,159 +3886,53 @@ impl MainWindow {
                 ))
                 .into(),
         );
-
-        // Toggle sync_prompts
-        sync_items.push(filter_pill(
-            Button::new()
-                .content(if sync.sync_prompts {
-                    "Đồng bộ nội dung prompt: Bật"
-                } else {
-                    "Đồng bộ nội dung prompt: Tắt (chỉ đồng bộ % & model)"
-                })
+        for device in &sync.devices {
+            let mark = if device.device_id == sync.device_id { " (máy này)" } else { "" };
+            rows.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((
+                        home_ui::text(&format!("{}{mark}", device.device_name), 12.0),
+                        home_ui::dim(&format_relative_iso(&device.last_seen), 12.0).grid_column(1),
+                    ))
+                    .into(),
+            );
+        }
+        rows.push(
+            Expander::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_click(context.message(WinMsg::ToggleSyncPrompts)),
-            sync.sync_prompts,
-        ));
-
-        // Retention policy
-        sync_items.push(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .children((
-                    TextBlock::new()
-                        .text("Lưu trữ:")
-                        .font_size(11.5)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .vertical_alignment(VerticalAlignment::Center),
-                    filter_pill(
+                .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                .is_expanded(!sync.has_oauth_creds && !sync.signed_in)
+                .header("Google OAuth Client")
+                .content(
+                    StackPanel::new().spacing(8.0).children((
+                        home_ui::dim(
+                            "Tạo OAuth Client loại Desktop app trên Google Cloud Console rồi dán vào đây.",
+                            12.0,
+                        )
+                        .text_wrapping(TextWrapping::Wrap),
+                        TextBox::new()
+                            .placeholder_text("Client ID")
+                            .text(&self.sync_client_id)
+                            .on_text_changed(context.callback(|v: Rc<str>| {
+                                WinMsg::SyncClientIdChanged(v.to_string())
+                            })),
+                        PasswordBox::new()
+                            .placeholder_text("Client Secret")
+                            .password(&self.sync_client_secret)
+                            .on_password_changed(context.callback(|v: Rc<str>| {
+                                WinMsg::SyncClientSecretChanged(v.to_string())
+                            })),
                         Button::new()
-                            .content("90 ngày")
-                            .on_click(
-                                context.message(WinMsg::SetSyncRetention(RetentionPolicy::Days90)),
-                            ),
-                        sync.retention == RetentionPolicy::Days90,
-                    ),
-                    filter_pill(
-                        Button::new()
-                            .content("1 năm")
-                            .on_click(
-                                context.message(WinMsg::SetSyncRetention(RetentionPolicy::Days365)),
-                            ),
-                        sync.retention == RetentionPolicy::Days365,
-                    ),
-                    filter_pill(
-                        Button::new()
-                            .content("Tất cả")
-                            .on_click(
-                                context.message(WinMsg::SetSyncRetention(RetentionPolicy::All)),
-                            ),
-                        sync.retention == RetentionPolicy::All,
-                    ),
-                ))
+                            .content("Lưu")
+                            .on_click(context.message(WinMsg::SaveSyncOAuthCreds)),
+                    )),
+                )
                 .into(),
         );
-
-        if let Some(ref st_msg) = sync.last_status {
-            sync_items.push(
-                TextBlock::new()
-                    .text(st_msg)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-        if let Some(ref err) = sync.error {
-            sync_items.push(
-                TextBlock::new()
-                    .text(err)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(220, 38, 38))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-
-        // Connected devices list from devices.json
-        if !sync.devices.is_empty() {
-            sync_items.push(
-                TextBlock::new()
-                    .text("THIẾT BỊ ĐANG LIÊN THÔNG")
-                    .font_size(11.0)
-                    .font_weight(FontWeight::BOLD)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .into(),
-            );
-            for dev in &sync.devices {
-                let is_self = dev.device_id == sync.device_id;
-                let tag = if is_self { " (Máy này)" } else { "" };
-                let os_label = if dev.os.eq_ignore_ascii_case("macos") {
-                    "macOS"
-                } else if dev.os.eq_ignore_ascii_case("windows") {
-                    "Windows"
-                } else {
-                    dev.os.as_str()
-                };
-                let seen = format_relative_iso(&dev.last_seen);
-                sync_items.push(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .children((
-                            TextBlock::new()
-                                .text(&format!("{} [{}]{tag}", dev.device_name, os_label))
-                                .font_size(11.5)
-                                .font_weight(if is_self {
-                                    FontWeight::SEMI_BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                }),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(&seen)
-                                .font_size(11.0)
-                                .foreground(Color::rgb(130, 135, 145)),
-                        ))
-                        .into(),
-                );
-            }
-        }
-
-        // OAuth Client ID / Secret Expander
-        let oauth_expander = Expander::new()
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .is_expanded(!sync.has_oauth_creds && !sync.signed_in)
-            .header("Cấu hình Google OAuth (Client ID & Secret)")
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text("Tạo OAuth Client ID (Desktop app) trên Google Cloud Console với Google Drive API và dán vào đây (lưu mã hóa DPAPI).")
-                        .font_size(11.5)
-                        .foreground(Color::rgb(130, 135, 145))
-                        .text_wrapping(TextWrapping::Wrap),
-                    TextBox::new()
-                        .placeholder_text("Google OAuth Client ID (...apps.googleusercontent.com)")
-                        .text(&self.sync_client_id)
-                        .on_text_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::SyncClientIdChanged(v.to_string())
-                        })),
-                    PasswordBox::new()
-                        .placeholder_text("Google OAuth Client Secret (GOCSPX-...)")
-                        .password(&self.sync_client_secret)
-                        .on_password_changed(context.callback(|v: Rc<str>| {
-                            WinMsg::SyncClientSecretChanged(v.to_string())
-                        })),
-                    Button::new()
-                        .content("Lưu thông tin OAuth")
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(context.message(WinMsg::SaveSyncOAuthCreds)),
-                )),
-            );
-        sync_items.push(oauth_expander.into());
-
-        out.push(card_border(StackPanel::new().spacing(8.0).children(sync_items)));
-        out
+        home_ui::card(StackPanel::new().spacing(12.0).children(rows)).into()
     }
+
 }
 
 fn format_relative_iso(iso: &str) -> String {
@@ -4003,32 +3971,22 @@ fn provider_color(provider: &str) -> Color {
     }
 }
 
-fn section_header(title: &str, color: Color, right_status: &str) -> View {
+fn section_header(title: &str, _color: Color, right_status: &str) -> View {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(8.0)
         .children((
-            TextBlock::new()
-                .text(title)
-                .font_size(12.0)
-                .font_weight(FontWeight::BOLD)
-                .foreground(color),
-            TextBlock::new()
+            home_ui::strong(title, 14.0),
+            home_ui::dim(right_status, 12.0)
                 .grid_column(1)
-                .text(right_status)
-                .font_size(11.5)
-                .foreground(Color::rgb(130, 135, 145)),
+                .vertical_alignment(VerticalAlignment::Center),
         ))
         .into()
 }
 
 fn filter_pill(btn: Button, selected: bool) -> View {
     if selected {
-        Border::new()
-            .corner_radius(6.0)
-            .border_thickness(Thickness::uniform(1.5))
-            .border_brush(Color::rgb(59, 130, 246))
-            .content(btn)
-            .into()
+        btn.style(ButtonStyle::Accent).into()
     } else {
         btn.into()
     }
@@ -4120,132 +4078,6 @@ fn compact_event_row(ev: &UsageEvent) -> View {
         .into()
 }
 
-fn event_card(ev: &UsageEvent, own_device_id: &str) -> View {
-    let is_prompt = ev.scope == "Prompt";
-    let (delta_text, delta_col) = if is_prompt {
-        (
-            format!("Prompt · hạn mức {:.2}%", ev.new_percent),
-            Color::rgb(59, 130, 246),
-        )
-    } else if ev.delta_percent > 0.0 {
-        (
-            format!(
-                "{:+.2}% → {:.2}% (còn {:.2}%)",
-                ev.delta_percent, ev.new_percent, ev.remaining_percent
-            ),
-            Color::rgb(220, 38, 38),
-        )
-    } else {
-        (
-            format!(
-                "{:+.2}% → {:.2}% (còn {:.2}%)",
-                ev.delta_percent, ev.new_percent, ev.remaining_percent
-            ),
-            Color::rgb(22, 163, 74),
-        )
-    };
-
-    let mut items: Vec<View> = Vec::new();
-
-    // Row 1: time_display | provider · account_label | surface
-    items.push(
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(8.0)
-            .children((
-                TextBlock::new()
-                    .text(&ev.time_display)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145)),
-                TextBlock::new()
-                    .grid_column(1)
-                    .text(&format!("{} · {}", ev.provider, ev.account_label))
-                    .font_size(11.5)
-                    .font_weight(FontWeight::BOLD)
-                    .foreground(provider_color(&ev.provider)),
-                TextBlock::new()
-                    .grid_column(2)
-                    .text(&ev.surface)
-                    .font_size(11.0)
-                    .foreground(Color::rgb(130, 135, 145)),
-            ))
-            .into(),
-    );
-
-    if !ev.device_name.trim().is_empty() {
-        let badge_color = if ev.device_id == own_device_id {
-            Color::rgb(59, 130, 246)
-        } else {
-            Color::rgb(16, 185, 129)
-        };
-        let suffix = if ev.device_id == own_device_id {
-            " · Máy này"
-        } else {
-            " · Đồng bộ"
-        };
-        items.push(
-            TextBlock::new()
-                .text(&format!("Thiết bị: {}{suffix}", ev.device_name))
-                .font_size(10.5)
-                .foreground(badge_color)
-                .into(),
-        );
-    }
-
-    // Row 2: model · Effort: effort | delta -> new% (còn rem%)
-    items.push(
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(8.0)
-            .children((
-                TextBlock::new()
-                    .text(&format!("{} · Effort: {}", ev.model, ev.effort))
-                    .font_size(12.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .text_wrapping(TextWrapping::Wrap),
-                TextBlock::new()
-                    .grid_column(1)
-                    .text(&delta_text)
-                    .font_size(11.5)
-                    .font_weight(FontWeight::BOLD)
-                    .foreground(delta_col),
-            ))
-            .into(),
-    );
-
-    if let Some(title) = &ev.conversation_title {
-        let t = title.trim();
-        let is_usage_page = t.eq_ignore_ascii_case("Cách sử dụng")
-            || t.eq_ignore_ascii_case("Usage")
-            || t.eq_ignore_ascii_case("Gemini");
-        if !t.is_empty() && !is_usage_page {
-            items.push(
-                TextBlock::new()
-                    .text(&format!("💬 Hội thoại: {t}"))
-                    .font_size(11.5)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-    }
-
-    if let Some(prompt) = &ev.prompt_content {
-        let p = prompt.trim();
-        if !p.is_empty() {
-            items.push(
-                TextBlock::new()
-                    .text(&format!("▸ Prompt: {p}"))
-                    .font_size(11.5)
-                    .foreground(Color::rgb(130, 135, 145))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            );
-        }
-    }
-
-    card_border(StackPanel::new().spacing(5.0).children(items))
-}
 
 fn kpi_tile(title: &str, color: Color, big_value: &str, sub1: &str, sub2: &str) -> Border {
     Border::new()
@@ -4278,14 +4110,7 @@ fn kpi_tile(title: &str, color: Color, big_value: &str, sub1: &str, sub2: &str) 
 }
 
 fn card_border(content: impl Into<View>) -> View {
-    Border::new()
-        .corner_radius(8.0)
-        .border_thickness(Thickness::uniform(1.0))
-        .border_brush(Color::argb(40, 128, 128, 128))
-        .background(Color::argb(20, 128, 128, 128))
-        .padding(Thickness::uniform(12.0))
-        .content(content)
-        .into()
+    home_ui::card(content).into()
 }
 
 pub fn run_app(

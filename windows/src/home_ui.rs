@@ -19,6 +19,10 @@ pub const CONTENT_WIDTH: f64 = POPUP_WIDTH - PAGE_PADDING * 2.0;
 pub const GAP: f64 = 8.0;
 pub const CELL_WIDTH: f64 = (CONTENT_WIDTH - GAP * (COLUMNS as f64 - 1.0)) / COLUMNS as f64;
 pub const CELL_HEIGHT: f64 = 84.0;
+/// How far the "remove" badge sticks out of a tile while editing.
+pub const BADGE_OVERHANG: f64 = 7.0;
+/// Left plus right border of a tile or card.
+const BORDERS: f64 = 2.0;
 
 /// Pixel position of a cell.
 pub fn cell_origin(col: i32, row: i32) -> (f64, f64) {
@@ -409,7 +413,7 @@ fn long_tile(id: TileId, quota: &ToolQuota, width: f64) -> View {
     if group.windows.is_empty() {
         lines.push(dim(&quota.note.replace('\n', " · "), 12.0).into());
     }
-    let bar_width = width - 14.0 * 2.0 - 26.0 - 12.0 - 26.0 - 40.0 - 8.0 * 2.0;
+    let bar_width = width - BORDERS - 14.0 * 2.0 - 26.0 - 12.0 - 26.0 - 40.0 - 8.0 * 2.0;
     for w in group.windows.iter().take(2) {
         lines.push(
             StackPanel::new()
@@ -505,7 +509,7 @@ fn activity_tile(stats: &OverviewStats, latest_age: &str, width: f64, is_large: 
     }
 
     let busiest = stats.days.iter().map(|d| d.total()).max().unwrap_or(0).max(1);
-    let day_width = (width - 24.0 - 6.0 * 6.0) / 7.0;
+    let day_width = (width - BORDERS - 24.0 - 6.0 * 6.0) / 7.0;
     let days: Vec<View> = stats
         .days
         .iter()
@@ -585,7 +589,7 @@ pub fn edit_marks(face: View) -> View {
                 .width(20.0)
                 .height(20.0)
                 .corner_radius(10.0)
-                .margin(4.0)
+                .margin(Thickness::new(-BADGE_OVERHANG, -BADGE_OVERHANG, 0.0, 0.0))
                 .background(ThemeBrush::PrimaryText)
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
@@ -637,7 +641,7 @@ pub fn quota_cards(id: TileId, quota: &ToolQuota) -> Vec<View> {
                             if w.percent >= 80.0 { value.foreground(ALERT) } else { value },
                         ))
                         .into(),
-                    bar(id, w, CONTENT_WIDTH - 14.0 * 2.0 - 2.0),
+                    bar(id, w, CONTENT_WIDTH - BORDERS - 14.0 * 2.0),
                 ];
                 if !w.reset.trim().is_empty() {
                     lines.push(dim(&w.reset, 12.0).into());

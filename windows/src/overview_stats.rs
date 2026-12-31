@@ -24,28 +24,30 @@ pub const ICON_DEEPSEEK: &[u8] =
     include_bytes!("../../macos/Resources/ProviderIcons/deepseek.png");
 pub const ICON_QWEN: &[u8] = include_bytes!("../../macos/Resources/ProviderIcons/qwen.png");
 
-static CHATGPT_ICON_URI: OnceLock<Option<String>> = OnceLock::new();
+static MONO_ICON_URIS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
 
-/// Writes the monochrome ChatGPT PNG once into `%LOCALAPPDATA%\UsageFollow\icons\chatgpt.png`
-/// and returns its `file:///...` URI so WinUI `BitmapIcon` (`show_as_monochrome(true)`) can
-/// automatically tint it for both light and dark themes.
-pub fn chatgpt_icon_uri() -> Option<&'static str> {
-    CHATGPT_ICON_URI
+/// URI of a single-color logo. It is written once to `%LOCALAPPDATA%\UsageFollow\icons`, because
+/// WinUI's `BitmapIcon` can only tint files, and these logos must be light in dark mode.
+pub fn mono_icon_uri(provider: &str) -> Option<&'static str> {
+    MONO_ICON_URIS
         .get_or_init(|| {
             let dir = storage::app_data_dir().join("icons");
             let _ = fs::create_dir_all(&dir);
-            let path = dir.join("chatgpt.png");
-            if !path.exists() || fs::metadata(&path).map(|m| m.len()).unwrap_or(0) != ICON_CHATGPT.len() as u64 {
-                let _ = fs::write(&path, ICON_CHATGPT);
+            let mut uris = HashMap::new();
+            for (name, file, bytes) in
+                [("ChatGPT", "chatgpt.png", ICON_CHATGPT), ("Grok", "grok.png", ICON_GROK)]
+            {
+                let path = dir.join(file);
+                let is_current = fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+                if is_current || fs::write(&path, bytes).is_ok() {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    uris.insert(name, format!("file:///{path}"));
+                }
             }
-            if path.exists() {
-                let norm = path.to_string_lossy().replace('\\', "/");
-                Some(format!("file:///{norm}"))
-            } else {
-                None
-            }
+            uris
         })
-        .as_deref()
+        .get(provider)
+        .map(String::as_str)
 }
 
 pub fn provider_icon_bytes(provider: &str) -> Option<&'static [u8]> {
