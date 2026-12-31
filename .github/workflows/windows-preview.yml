@@ -36,7 +36,7 @@ jobs:
         run: cargo check --release --features preview 2>&1 | Tee-Object ../check.log; exit $LASTEXITCODE
 
       - name: Unit tests
-        run: cargo test --release tile_grid; if ($LASTEXITCODE) { exit $LASTEXITCODE }; cargo test --release quota_ring; exit $LASTEXITCODE
+        run: cargo test --release; exit $LASTEXITCODE
 
       - name: Build preview and release
         run: |

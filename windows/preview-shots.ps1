@@ -53,6 +53,13 @@ function ClickName($name) {
   }
   Log "NOT FOUND: $name"
 }
+function IsVisible($name) {
+  $byName = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $byApp = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty), $app.Id
+  $both = New-Object System.Windows.Automation.AndCondition $byName, $byApp
+  $item = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Descendants', $both)
+  [bool]($item -and -not $item.Current.IsOffscreen)
+}
 function Scroll([int]$notches) {
   MoveTo 1700 800
   [Win.Mouse]::mouse_event(0x0800, 0, 0, $notches * 120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
@@ -107,6 +114,23 @@ foreach ($page in 'Claude', 'Antigravity', 'Gemini', 'ChatGPT', 'AI Studio') {
 Open 'Claude' 'dark'; Scroll -20; Shot 'acc-Claude-dark'; Close 'acc-Claude-dark'
 Remove-Item Env:UF_ACCOUNTS
 Open 'Claude' 'light'; Shot 'empty-Claude'; Close 'empty-Claude'
+
+# Expanders, switches and drop-downs must keep the user's choice after the page redraws.
+$env:UF_ACCOUNTS = '1'
+Open 'Claude' 'light'
+ClickName 'Thêm tài khoản Claude'; Start-Sleep 3; Scroll -20; Shot 'expander-open'
+Log "expander open: $(IsVisible 'Lấy từ Claude Desktop')"
+ClickName 'Thêm tài khoản Claude'; Start-Sleep 3
+Log "expander closed: $(-not (IsVisible 'Lấy từ Claude Desktop'))"
+Close 'expander'
+Remove-Item Env:UF_ACCOUNTS
+Open 'settings' 'light'
+ClickName 'Đồng bộ nội dung prompt'; Start-Sleep 3
+Log "prompt switch off: $(Sql "select value from sync_state where key='sync_prompts'")"
+ClickName 'Đồng bộ nội dung prompt'; Start-Sleep 3
+Log "prompt switch on: $(Sql "select value from sync_state where key='sync_prompts'")"
+ClickName 'Giao diện'; ClickName 'Tối'; Start-Sleep 3; Shot 'theme-picked'
+Close 'choices'
 
 # Deleting history asks first. One old event is added so that a shorter retention has something to delete.
 Log "old event: $(Sql "insert into usage_events(event_uid,timestamp,time_display,provider,account_id,account_label,surface,model,effort,scope,old_percent,new_percent,delta_percent,remaining_percent) values('old1','2026-06-01T00:00:00+00:00','01/06','Claude','a','a','Web','Opus','High','Prompt',0,0,0,100)")"

@@ -132,6 +132,7 @@ final class UsageDatabase: ObservableObject {
         runMigrations()
         ensureLocalDeviceIdentity()
         backfillLegacyEvents()
+        normalizeEventTimes()
         migrateLegacyClaudeKey()
         reloadCache()
     }
@@ -346,6 +347,17 @@ final class UsageDatabase: ObservableObject {
             sqlite3_finalize(uStmt)
         }
         sqlite3_exec(db, "COMMIT", nil, nil, nil)
+    }
+
+    /// Events synced from Windows up to v2.8.2 carry local times with an offset. Event times are sorted and
+    /// compared as text, so they must all be UTC.
+    private func normalizeEventTimes() {
+        guard let db else { return }
+        sqlite3_exec(db, """
+            UPDATE usage_events SET timestamp = strftime('%Y-%m-%dT%H:%M:%SZ', timestamp)
+            WHERE (timestamp LIKE '%+__:__' OR timestamp LIKE '%-__:__')
+              AND strftime('%Y-%m-%dT%H:%M:%SZ', timestamp) IS NOT NULL
+            """, nil, nil, nil)
     }
 
     static func sha256Hex(_ input: String) -> String {
@@ -730,7 +742,7 @@ final class UsageDatabase: ObservableObject {
             model, effort, scope, conversation_id, conversation_title,
             prompt_content, surface, old_percent, new_percent, delta_percent,
             remaining_percent, resets_at, device_id, device_name, synced_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+        ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }

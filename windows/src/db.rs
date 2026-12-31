@@ -216,6 +216,22 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Event times are stored in UTC, exactly like the macOS app writes them, because they are sorted and
+/// compared as text.
+fn utc_text(time: chrono::DateTime<Utc>) -> String {
+    time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// Up to v2.8.2 Windows stored local times with an offset, which sorted hours away from macOS events.
+fn normalize_event_times(conn: &Connection) {
+    let _ = conn.execute(
+        "UPDATE usage_events SET timestamp = strftime('%Y-%m-%dT%H:%M:%SZ', timestamp)
+         WHERE (timestamp LIKE '%+__:__' OR timestamp LIKE '%-__:__')
+           AND strftime('%Y-%m-%dT%H:%M:%SZ', timestamp) IS NOT NULL",
+        [],
+    );
+}
+
 impl UsageDatabase {
     pub fn open() -> Self {
         let data_dir = storage::app_data_dir();
@@ -280,6 +296,7 @@ impl UsageDatabase {
         db.run_migrations();
         db.ensure_device_identity();
         db.backfill_sync_columns();
+        normalize_event_times(&db.conn);
         db.migrate_legacy_claude_key();
         db
     }
@@ -609,7 +626,7 @@ impl UsageDatabase {
             return false;
         }
         let now = Local::now();
-        let timestamp = now.to_rfc3339();
+        let timestamp = utc_text(now.with_timezone(&Utc));
         let time_display = now.format("%Y-%m-%d %H:%M:%S").to_string();
         let old_p = round2(ev.old_percent.clamp(0.0, 100.0));
         let new_p = round2(ev.new_percent.clamp(0.0, 100.0));
@@ -843,7 +860,7 @@ impl UsageDatabase {
                     model, effort, scope, conversation_id, conversation_title,
                     prompt_content, surface, old_percent, new_percent, delta_percent,
                     remaining_percent, resets_at, device_id, device_name, synced_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                 ) VALUES (?1, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', ?2), ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     ev.event_uid,
                     ev.timestamp,
@@ -874,7 +891,7 @@ impl UsageDatabase {
 
     /// How many events `prune_old_events` would delete.
     pub fn count_old_events(&self, older_than_days: i64) -> usize {
-        let cutoff = (Utc::now() - chrono::Duration::days(older_than_days)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::days(older_than_days));
         self.conn
             .query_row(
                 "SELECT COUNT(*) FROM usage_events WHERE timestamp < ?1",
@@ -888,7 +905,7 @@ impl UsageDatabase {
         if older_than_days <= 0 {
             return 0;
         }
-        let cutoff = (Utc::now() - chrono::Duration::days(older_than_days)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::days(older_than_days));
         self.conn
             .execute(
                 "DELETE FROM usage_events WHERE timestamp < ?1",
@@ -902,7 +919,7 @@ impl UsageDatabase {
     }
 
     pub fn count_recent_events(&self, provider: &str, account_id: &str, hours: i64) -> usize {
-        let cutoff = (Local::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::hours(hours));
         let count: i64 = self
             .conn
             .query_row(
@@ -915,7 +932,7 @@ impl UsageDatabase {
     }
 
     pub fn count_provider_events(&self, provider: &str, hours: i64) -> usize {
-        let cutoff = (Local::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::hours(hours));
         let count: i64 = self
             .conn
             .query_row(
@@ -928,7 +945,7 @@ impl UsageDatabase {
     }
 
     pub fn top_models_recent(&self, hours: i64, limit: usize) -> Vec<(String, String, usize)> {
-        let cutoff = (Local::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::hours(hours));
         let mut out = Vec::new();
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT provider, model, COUNT(*) AS cnt
@@ -954,7 +971,7 @@ impl UsageDatabase {
     }
 
     pub fn surface_breakdown_recent(&self, hours: i64) -> Vec<(String, usize)> {
-        let cutoff = (Local::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let cutoff = utc_text(Utc::now() - chrono::Duration::hours(hours));
         let mut out = Vec::new();
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT surface, COUNT(*) AS cnt
@@ -1021,4 +1038,31 @@ impl UsageDatabase {
 fn csv_esc(s: &str) -> String {
     let escaped = s.replace('"', "\"\"");
     format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_times_become_utc() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_events (id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL);
+             INSERT INTO usage_events (timestamp) VALUES
+                ('2026-12-31T21:34:32.194415600+07:00'),
+                ('2026-12-31T14:35:26Z'),
+                ('2026-12-31T20:00:00-05:00'),
+                ('not a time');",
+        )
+        .unwrap();
+        normalize_event_times(&conn);
+        normalize_event_times(&conn);
+        let mut stmt = conn.prepare("SELECT timestamp FROM usage_events ORDER BY id").unwrap();
+        let times: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(
+            times,
+            ["2026-12-31T14:34:32Z", "2026-12-31T14:35:26Z", "2027-01-01T01:00:00Z", "not a time"]
+        );
+    }
 }

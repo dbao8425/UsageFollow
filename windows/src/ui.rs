@@ -209,7 +209,8 @@ fn ensure_icon_path() -> PathBuf {
     let dir = storage::app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("app_icon.ico");
-    if !path.exists() {
+    // Also replaces the copy an older version left behind.
+    if !std::fs::read(&path).is_ok_and(|saved| saved == EMBEDDED_ICON) {
         let _ = std::fs::write(&path, EMBEDDED_ICON);
     }
     path
@@ -574,6 +575,7 @@ enum WinMsg {
     AskDelete(PendingDelete),
     ConfirmDelete,
     CancelDelete,
+    ExpandedChanged(&'static str, bool),
 
     // Claude multi-account & imports
     ClaudeLabelChanged(String),
@@ -660,6 +662,8 @@ struct MainWindow {
     detail_events: Vec<UsageEvent>,
     popup_height: f64,
     pending_delete: Option<PendingDelete>,
+    /// Expanders the user opened or closed, by title.
+    expanded: std::collections::HashMap<&'static str, bool>,
     theme: WindowTheme,
     snapshot: Snapshot,
 
@@ -872,6 +876,7 @@ impl Component for MainWindow {
             detail_events: Vec::new(),
             popup_height,
             pending_delete: None,
+            expanded: Default::default(),
             theme: WindowTheme::System,
             snapshot,
             claude_label: String::new(),
@@ -1071,6 +1076,9 @@ impl Component for MainWindow {
             }
             WinMsg::AskDelete(pending) => self.pending_delete = Some(pending),
             WinMsg::CancelDelete => self.pending_delete = None,
+            WinMsg::ExpandedChanged(title, is_open) => {
+                self.expanded.insert(title, is_open);
+            }
             WinMsg::ConfirmDelete => match self.pending_delete.take() {
                 Some(PendingDelete::Retention(policy, _)) => {
                     self.update(WinMsg::SetSyncRetention(policy), context);
@@ -1718,16 +1726,6 @@ fn account_row(
 
 fn rows_card(rows: Vec<View>) -> View {
     home_ui::card(StackPanel::new().spacing(12.0).children(rows)).into()
-}
-
-fn expander(title: &str, is_expanded: bool, rows: Vec<View>) -> View {
-    Expander::new()
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        .is_expanded(is_expanded)
-        .header(title)
-        .content(StackPanel::new().spacing(10.0).children(rows))
-        .into()
 }
 
 fn wide_button(label: &str, is_primary: bool) -> Button {
@@ -2491,7 +2489,7 @@ impl MainWindow {
             out.push(rows_card(rows));
         }
 
-        out.push(expander(
+        out.push(self.expander(
             "Thêm tài khoản Claude",
             self.snapshot.claude_accounts.is_empty(),
             vec![
@@ -2520,6 +2518,7 @@ impl MainWindow {
                         .on_click(context.message(WinMsg::SaveClaudeManual)),
                 ),
             ],
+            context,
         ));
 
         // Local Claude Code logs (~/.claude/projects), read offline.
@@ -2563,7 +2562,7 @@ impl MainWindow {
                     "",
                 ));
             }
-            out.push(expander("Claude Code trên máy này", false, rows));
+            out.push(self.expander("Claude Code trên máy này", false, rows, context));
         }
         out
     }
@@ -2671,7 +2670,7 @@ impl MainWindow {
                     )
                 })
                 .collect();
-            out.push(expander("Hạn mức theo model", a.quota_groups.is_empty(), rows));
+            out.push(self.expander("Hạn mức theo model", a.quota_groups.is_empty(), rows, context));
         }
         if let Some(a) = agy.filter(|a| !a.recent_conversations.is_empty()) {
             let rows = a
@@ -2680,10 +2679,10 @@ impl MainWindow {
                 .take(10)
                 .map(|c| info_row(&c.title, c.model.as_deref().unwrap_or(""), ""))
                 .collect();
-            out.push(expander("Hội thoại gần đây", false, rows));
+            out.push(self.expander("Hội thoại gần đây", false, rows, context));
         }
 
-        out.push(expander(
+        out.push(self.expander(
             "Đăng nhập Google khi không mở Antigravity",
             false,
             vec![
@@ -2712,6 +2711,7 @@ impl MainWindow {
                         .on_click(context.message(WinMsg::SaveAgyCloudToken)),
                 ),
             ],
+            context,
         ));
 
         let mut buttons: Vec<View> = vec![Button::new()
@@ -2726,7 +2726,7 @@ impl MainWindow {
                     .into(),
             );
         }
-        out.push(expander(
+        out.push(self.expander(
             if is_manual { "Kết nối thủ công (đang dùng)" } else { "Kết nối thủ công" },
             false,
             vec![
@@ -2746,6 +2746,7 @@ impl MainWindow {
                     .children(buttons)
                     .into(),
             ],
+            context,
         ));
         out
     }
@@ -2856,7 +2857,7 @@ impl MainWindow {
                         info_row(&m.display_name, &limits, "")
                     })
                     .collect();
-                out.push(expander("Model dùng được qua API", false, rows));
+                out.push(self.expander("Model dùng được qua API", false, rows, context));
             }
         }
 
@@ -2872,7 +2873,7 @@ impl MainWindow {
             note("Trong chrome://extensions, bật Developer mode, bấm Load unpacked rồi chọn thư mục này. Sau đó gửi một prompt trên gemini.google.com."),
         ]));
 
-        out.push(expander(
+        out.push(self.expander(
             "Thêm tài khoản hoặc API Key",
             false,
             vec![
@@ -2901,6 +2902,7 @@ impl MainWindow {
                     .on_click(context.message(WinMsg::AddGeminiAccount))
                     .into(),
             ],
+            context,
         ));
         out
     }
@@ -3060,6 +3062,27 @@ impl MainWindow {
                 .into(),
         );
         out
+    }
+
+    /// Collapsible card. The control follows `is_expanded` on every render, so what the user opened or
+    /// closed has to be remembered.
+    fn expander(
+        &self,
+        title: &'static str,
+        is_expanded_at_first: bool,
+        rows: Vec<View>,
+        context: &mut ViewContext<Self>,
+    ) -> View {
+        Expander::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .is_expanded(self.expanded.get(title).copied().unwrap_or(is_expanded_at_first))
+            .on_is_expanded_changed(
+                context.callback(move |is_open| WinMsg::ExpandedChanged(title, is_open)),
+            )
+            .header(title)
+            .content(StackPanel::new().spacing(10.0).children(rows))
+            .into()
     }
 
     fn confirm_delete(&self, question: &str, context: &mut ViewContext<Self>) -> View {
@@ -3302,36 +3325,32 @@ impl MainWindow {
             );
         }
         rows.push(
-            Expander::new()
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .is_expanded(!sync.has_oauth_creds && !sync.signed_in)
-                .header("Google OAuth Client")
-                .content(
-                    StackPanel::new().spacing(8.0).children((
-                        home_ui::dim(
-                            "Tạo OAuth Client loại Desktop app trên Google Cloud Console rồi dán vào đây.",
-                            12.0,
-                        )
-                        .text_wrapping(TextWrapping::Wrap),
-                        TextBox::new()
-                            .placeholder_text("Client ID")
-                            .text(&self.sync_client_id)
-                            .on_text_changed(context.callback(|v: Rc<str>| {
-                                WinMsg::SyncClientIdChanged(v.to_string())
-                            })),
-                        PasswordBox::new()
-                            .placeholder_text("Client Secret")
-                            .password(&self.sync_client_secret)
-                            .on_password_changed(context.callback(|v: Rc<str>| {
-                                WinMsg::SyncClientSecretChanged(v.to_string())
-                            })),
-                        Button::new()
-                            .content("Lưu")
-                            .on_click(context.message(WinMsg::SaveSyncOAuthCreds)),
-                    )),
-                )
-                .into(),
+            self.expander(
+                "Google OAuth Client",
+                !sync.has_oauth_creds && !sync.signed_in,
+                vec![
+                    note("Tạo OAuth Client loại Desktop app trên Google Cloud Console rồi dán vào đây."),
+                    TextBox::new()
+                        .placeholder_text("Client ID")
+                        .text(&self.sync_client_id)
+                        .on_text_changed(context.callback(|v: Rc<str>| {
+                            WinMsg::SyncClientIdChanged(v.to_string())
+                        }))
+                        .into(),
+                    PasswordBox::new()
+                        .placeholder_text("Client Secret")
+                        .password(&self.sync_client_secret)
+                        .on_password_changed(context.callback(|v: Rc<str>| {
+                            WinMsg::SyncClientSecretChanged(v.to_string())
+                        }))
+                        .into(),
+                    Button::new()
+                        .content("Lưu")
+                        .on_click(context.message(WinMsg::SaveSyncOAuthCreds))
+                        .into(),
+                ],
+                context,
+            ),
         );
         home_ui::card(StackPanel::new().spacing(12.0).children(rows)).into()
     }
