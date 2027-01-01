@@ -587,7 +587,7 @@ final class SyncService: ObservableObject {
                     continue
                 }
                 let result = try await downloadDriveFile(token: token, fileId: file.id, rangeStart: nil)
-                if !result.data.isEmpty, let decompressed = Self.gunzip(result.data) {
+                if !result.data.isEmpty, let decompressed = await Self.gunzip(result.data) {
                     let count = parseAndInsertJSONL(decompressed)
                     if count > 0 { insertedAny = true }
                     if !sig.isEmpty {
@@ -636,7 +636,7 @@ final class SyncService: ObservableObject {
             guard ym.count == 7, ym < currentYM else { continue }
 
             let result = try await downloadDriveFile(token: token, fileId: file.id, rangeStart: nil)
-            guard !result.data.isEmpty, let gzData = Self.gzip(result.data) else { continue }
+            guard !result.data.isEmpty, let gzData = await Self.gzip(result.data) else { continue }
             let gzName = file.name + ".gz"
             if let existingGz = try await findFile(token: token, folderId: folderId, name: gzName) {
                 try await updateDriveFileMedia(token: token, fileId: existingGz.id, mimeType: "application/gzip", data: gzData)
@@ -886,15 +886,20 @@ final class SyncService: ObservableObject {
         return df.string(from: Date())
     }
 
-    private static func gzip(_ data: Data) -> Data? {
-        runFilterProcess("/usr/bin/gzip", ["-c"], input: data)
+    private static func gzip(_ data: Data) async -> Data? {
+        await Task.detached(priority: .utility) {
+            runFilterProcess("/usr/bin/gzip", ["-c"], input: data)
+        }.value
     }
 
-    private static func gunzip(_ data: Data) -> Data? {
-        runFilterProcess("/usr/bin/gzip", ["-dc"], input: data)
+    private static func gunzip(_ data: Data) async -> Data? {
+        await Task.detached(priority: .utility) {
+            runFilterProcess("/usr/bin/gzip", ["-dc"], input: data)
+        }.value
     }
 
-    private static func runFilterProcess(_ path: String, _ args: [String], input: Data) -> Data? {
+    /// Runs a stdin->stdout filter process without pipe deadlock (feeds stdin concurrently while draining stdout).
+    private nonisolated static func runFilterProcess(_ path: String, _ args: [String], input: Data) -> Data? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
@@ -905,9 +910,21 @@ final class SyncService: ObservableObject {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            inPipe.fileHandleForWriting.write(input)
-            try? inPipe.fileHandleForWriting.close()
+            let writer = inPipe.fileHandleForWriting
+            let writeDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                defer {
+                    try? writer.close()
+                    writeDone.signal()
+                }
+                do {
+                    try writer.write(contentsOf: input)
+                } catch {
+                    // Process exited early or closed stdin; stdout drain will finish cleanly.
+                }
+            }
             let output = outPipe.fileHandleForReading.readDataToEndOfFile()
+            writeDone.wait()
             proc.waitUntilExit()
             return proc.terminationStatus == 0 ? output : nil
         } catch {

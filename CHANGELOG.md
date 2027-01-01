@@ -4,6 +4,28 @@ All notable changes to **Usage Follow** (formerly **ClaudeUsage**) are documente
 
 ---
 
+## [2.8.4] - 2027-01-01
+
+### Added
+- **Quản lý tài khoản trên macOS**: trang chi tiết của **Claude**, **Antigravity**, và **Gemini** có danh sách tài khoản đã kết nối kèm công tắc bật/tắt và nút xoá từng tài khoản; tự phân biệt tài khoản trùng tên bằng email / mã `org`.
+- **Hiển thị tài khoản trên lịch sử & 5 prompt gần nhất (macOS)**: mỗi dòng lịch sử ghi rõ tài khoản (email hoặc nhãn) ở đầu dòng chú thích; đổi tài khoản trong `Picker` của Claude/Gemini sẽ lọc luôn danh sách 5 prompt gần nhất theo đúng tài khoản đó.
+- **Theo dõi lượt dùng & ước tính `~%` cho gói Claude Free (macOS)**: khi API `/usage` không công bố `%` (gói Free), app tự bắt lượt prompt mới từ `chat_conversations` (tên chat, project, prompt, model) và hiển thị ước tính `~4%/lượt` trong 5 giờ thay vì kẹt ở `"Đang đồng bộ"`.
+
+### Changed
+- **Tối ưu RAM & CPU cho Browser Extension (Dia/Chrome)**:
+  - Ngắt ngay `MutationObserver` & `pollTimer` và đặt `about:blank` trước khi gỡ iframe ẩn `/usage` để giải phóng bộ nhớ Angular ngay lập tức; giãn chu kỳ sync nền lên 15 phút và chỉ dùng `offscreen` khi có prompt mới hoặc bấm Đồng bộ.
+  - Giãn chu kỳ vẽ lại widget nổi Gemini từ 2 giây lên 30 giây (chỉ chạy khi tab đang hiển thị).
+  - Giãn `HEARTBEAT_ALARM` lên 5 phút, `sendHeartbeat` lên 3 phút, AI Studio lên 30 giây và `conversation_meta` lên 10 giây.
+- **Tối ưu đọc log Claude Code & Antigravity (macOS)**: thêm cache theo `(path, mtime, fileSize)` cho `ClaudeCodeLogReader.readLocalSummary()` (giảm từ ~3 giây xuống ~2 ms khi refresh), chỉ đọc phần đuôi file log lớn và đẩy toàn bộ việc đọc log ra khỏi Main Thread.
+
+### Fixed
+- **Treo cứng (Not Responding) trên macOS khi sang tháng mới**: sửa lỗi pipe deadlock 64 KB trong `SyncService.runFilterProcess` khi nén/giải nén `gzip`/`gunzip` file đồng bộ lớn trên Main Thread (chuyển sang ghi `stdin` song song đọc `stdout` trên background task).
+- **Tương phản kém ở chế độ Sáng (macOS)**: ép `NSAppearance.darkAqua` cho `FloatingControlCenterPanel` (giữ `SoftBackdropView` đọc `NSApp.effectiveAppearance`) để các nút `Picker`, menu thả xuống và control AppKit hiển thị nền tối chữ trắng rõ nét.
+- **Trùng tài khoản Claude & kẹt phiên đăng nhập (macOS)**: xoá sạch cookie cũ trong `LoginWindow` mỗi lần mở `Đăng nhập Claude`, lấy lại email cho tài khoản đã có `org_id`, và tự cập nhật key vào tài khoản sẵn có khi trùng `sessionKey` / `org_id`.
+- **Nhận nhầm tên gói Gemini**: chỉ đọc `.mavatar-tier-label` ở góc dưới sidebar (từ cả tab Gemini chính lẫn `/usage`) và lưu bền vào `sync_state`, tránh bắt nhầm badge `PRO` cạnh tiêu đề "Hạn mức sử dụng" trên tài khoản Plus.
+
+---
+
 ## [2.8.3] - 2026-12-31
 
 ### Added

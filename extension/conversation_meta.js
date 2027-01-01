@@ -67,7 +67,7 @@
           }
         );
       } catch (_) {}
-    }, 3000);
+    }, 10_000);
   }
 
   window.__ufConversation = { project, watch };

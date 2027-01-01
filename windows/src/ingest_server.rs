@@ -1,4 +1,4 @@
-//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.8.3.
+//! Local HTTP Ingest Server (127.0.0.1:47821) for Usage Follow v2.8.4.
 //! Receives automatic events from the Companion Browser Extension (Gemini Web / Claude Web / ChatGPT Web),
 //! runtime endpoint bridges from Antigravity 2.0 hooks, and toast ack callbacks (`/api/ack`).
 
@@ -179,7 +179,7 @@ fn handle_client(
             &mut stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","app":"UsageFollow","version":"2.8.3","extension_version":"2.8.3"}"#,
+            r#"{"status":"ok","app":"UsageFollow","version":"2.8.4","extension_version":"2.8.4"}"#,
         );
         return;
     }

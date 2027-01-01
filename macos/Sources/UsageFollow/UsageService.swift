@@ -36,6 +36,8 @@ struct ClaudeAccountState: Identifiable {
     var usage: UsageResponse?
     /// "Pro", "Max 5x", "Team"...
     var plan: String? = nil
+    /// Turn count in the last 5h (used for ~4%/turn estimate on Free plans that do not publish %).
+    var turnsLast5h: Int = 0
 }
 
 private struct ConversationSnapshot: Sendable {
@@ -60,6 +62,7 @@ final class UsageService: ObservableObject {
     private let db: UsageDatabase
     private var lastFiveHourPercent: [String: Double] = [:]
     private var lastSevenDayPercent: [String: Double] = [:]
+    private var lastFreeTurnSignature: [String: String] = [:]
     private var timer: Timer?
 
     private let session: URLSession = {
@@ -130,14 +133,15 @@ final class UsageService: ObservableObject {
                 error: prev?.error,
                 lastUpdated: prev?.lastUpdated,
                 usage: prev?.usage,
-                plan: prev?.plan
+                plan: prev?.plan,
+                turnsLast5h: db.countRecentEvents(provider: "Claude", accountId: rec.id, hours: 5)
             )
         }
     }
 
     func start() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
@@ -149,6 +153,17 @@ final class UsageService: ObservableObject {
         }
         guard !k.isEmpty else {
             error = "Vui lòng nhập sessionKey hợp lệ."
+            return
+        }
+
+        // Reuse existing account if this exact sessionKey is already saved.
+        if let existing = accounts.first(where: { Keychain.get("acct:\($0.id):secret") == k }) {
+            if !existing.enabled {
+                db.setAccountEnabled(id: existing.id, enabled: true)
+            }
+            error = nil
+            loadAccounts()
+            refresh()
             return
         }
 
@@ -263,16 +278,33 @@ final class UsageService: ObservableObject {
 
         do {
             let (org, fetchedEmail) = try await resolveOrgAndEmail(acct: acct, key: key)
+            // If a newly added account (orgId == nil) resolves to the same orgId as an existing account,
+            // refresh the existing account's key and remove the duplicate row.
+            if acct.orgId == nil,
+               let existing = accounts.first(where: { $0.id != acct.id && $0.orgId == org }) {
+                Keychain.set(key, for: "acct:\(existing.id):secret")
+                if let fetchedEmail, fetchedEmail != existing.email {
+                    db.updateAccountMeta(id: existing.id, email: fetchedEmail, orgId: org)
+                }
+                if !existing.enabled {
+                    db.setAccountEnabled(id: existing.id, enabled: true)
+                }
+                removeAccount(id: acct.id)
+                DispatchQueue.main.async { [weak self] in self?.refresh() }
+                return
+            }
             if org != acct.orgId || (fetchedEmail != nil && fetchedEmail != acct.email) {
                 db.updateAccountMeta(id: acct.id, email: fetchedEmail, orgId: org)
             }
 
             let data = try await get("https://claude.ai/api/organizations/\(org)/usage", key)
             let decoded = try JSONDecoder().decode(UsageResponse.self, from: data)
-
-            await checkAndLogChanges(acct: acct, orgId: org, key: key, newUsage: decoded)
-
             let plan = acct.plan == nil ? await fetchPlan(orgId: org, key: key) : acct.plan
+            DiagLog.log("claude poll id=\(acct.id) plan=\(plan ?? "nil") 5h=\(decoded.five_hour?.utilization.map { String($0) } ?? "nil") 7d=\(decoded.seven_day?.utilization.map { String($0) } ?? "nil")")
+
+            await checkAndLogChanges(acct: acct, orgId: org, key: key, plan: plan, newUsage: decoded)
+
+            let turns5h = db.countRecentEvents(provider: "Claude", accountId: acct.id, hours: 5)
             let now = Date()
             updateAccount(id: acct.id) {
                 $0.loading = false
@@ -280,11 +312,13 @@ final class UsageService: ObservableObject {
                 $0.plan = plan
                 if let fetchedEmail { $0.email = fetchedEmail }
                 $0.usage = decoded
+                $0.turnsLast5h = turns5h
                 $0.lastUpdated = now
                 $0.error = nil
             }
             self.lastUpdated = now
         } catch {
+            DiagLog.log("claude poll err id=\(acct.id) \(error.localizedDescription)")
             updateAccount(id: acct.id) {
                 $0.loading = false
                 let freshWebSync = ($0.lastWebSync.map { Date().timeIntervalSince($0) < 300 } ?? false) && $0.usage != nil
@@ -429,7 +463,9 @@ final class UsageService: ObservableObject {
                    let key = Keychain.get("acct:\(acctId):secret"), !key.isEmpty {
                     webSnap = await self.fetchLatestConversationSnapshot(orgId: oid, key: key)
                 }
-                let codeTurn = ClaudeCodeLogReader.readLatestTurn(maxAgeSeconds: 600)
+                let codeTurn = await Task.detached(priority: .utility) {
+                    ClaudeCodeLogReader.readLatestTurn(maxAgeSeconds: 600)
+                }.value
                 if let ct = codeTurn,
                    (webSnap == nil || webSnap?.updatedAt == nil || ct.timestamp > webSnap!.updatedAt!) {
                     enrichedSnap = ConversationSnapshot(
@@ -502,7 +538,7 @@ final class UsageService: ObservableObject {
         }
     }
 
-    private func checkAndLogChanges(acct: ClaudeAccountState, orgId: String, key: String, newUsage: UsageResponse) async {
+    private func checkAndLogChanges(acct: ClaudeAccountState, orgId: String, key: String, plan: String?, newUsage: UsageResponse) async {
         var fhDeltaTriggered = false
         var sdDeltaTriggered = false
 
@@ -517,10 +553,61 @@ final class UsageService: ObservableObject {
             }
         }
 
+        // Free / unpublished plans (either both limits nil, or Free plan with 0% delta):
+        // track turns from chat_conversations so prompts/chats/projects still log and ~4%/turn estimate updates.
+        let noLimits = (newUsage.five_hour == nil && newUsage.seven_day == nil)
+        let isFreeNoDelta = (plan == "Free" && !fhDeltaTriggered && !sdDeltaTriggered)
+        if noLimits || isFreeNoDelta {
+            if let webSnap = await fetchLatestConversationSnapshot(orgId: orgId, key: key) {
+                let tsSec = Int(webSnap.updatedAt?.timeIntervalSince1970 ?? 0)
+                let sig = "\(webSnap.conversationId ?? "")|\(tsSec)|\(webSnap.promptContent ?? "")"
+                let prevSig = lastFreeTurnSignature[acct.id]
+                lastFreeTurnSignature[acct.id] = sig
+
+                let shouldLog: Bool = {
+                    if let prevSig { return prevSig != sig }
+                    // First poll after launch: log only if updated within last 10 minutes and not already in DB.
+                    guard let updated = webSnap.updatedAt, Date().timeIntervalSince(updated) < 600 else { return false }
+                    let dup = db.events.prefix(20).contains { ev in
+                        ev.provider == "Claude"
+                            && ev.conversationId == webSnap.conversationId
+                            && (ev.promptContent ?? "") == (webSnap.promptContent ?? "")
+                    }
+                    return !dup
+                }()
+
+                db.syncConversationTitle(conversationId: webSnap.conversationId, title: webSnap.conversationTitle)
+                db.syncConversationProject(conversationId: webSnap.conversationId, project: webSnap.project)
+
+                if shouldLog {
+                    let surface = SurfaceDetector.detectSurface(for: "Claude")
+                    db.recordEvent(NewUsageEvent(
+                        provider: "Claude",
+                        accountId: acct.id,
+                        accountLabel: acct.label,
+                        model: webSnap.model,
+                        effort: webSnap.effort,
+                        scope: "Claude · Ước tính",
+                        conversationId: webSnap.conversationId,
+                        conversationTitle: webSnap.conversationTitle,
+                        promptContent: webSnap.promptContent,
+                        surface: surface,
+                        oldPercent: 0,
+                        newPercent: 0,
+                        resetsAt: nil
+                    ), allowZeroDelta: true)
+                    DiagLog.log("claude free turn logged conv=\(webSnap.conversationId ?? "") title=\(webSnap.conversationTitle ?? "")")
+                }
+            }
+            if noLimits { return }
+        }
+
         var snapshot: ConversationSnapshot?
         if fhDeltaTriggered || sdDeltaTriggered {
             let webSnap = await fetchLatestConversationSnapshot(orgId: orgId, key: key)
-            let codeTurn = ClaudeCodeLogReader.readLatestTurn(maxAgeSeconds: 600)
+            let codeTurn = await Task.detached(priority: .utility) {
+                ClaudeCodeLogReader.readLatestTurn(maxAgeSeconds: 600)
+            }.value
 
             if let ct = codeTurn,
                (webSnap == nil || webSnap?.updatedAt == nil || ct.timestamp > webSnap!.updatedAt!) {
@@ -696,6 +783,7 @@ final class UsageService: ObservableObject {
                     ?? (latest["project"] as? [String: Any])?["name"] as? String
             )
         } catch {
+            DiagLog.log("claude fetchLatestConversationSnapshot err=\(error.localizedDescription)")
             return nil
         }
     }
@@ -783,7 +871,9 @@ final class UsageService: ObservableObject {
 
     private func resolveOrgAndEmail(acct: ClaudeAccountState, key: String) async throws -> (String, String?) {
         if let org = acct.orgId, !org.isEmpty {
-            return (org, acct.email)
+            var email = acct.email
+            if email == nil { email = await fetchAccountEmail(key: key) }
+            return (org, email)
         }
         let data = try await get("https://claude.ai/api/organizations", key)
         guard let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
@@ -821,7 +911,11 @@ final class UsageService: ObservableObject {
         guard let data = try? await get("https://claude.ai/api/auth/current_account", key),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
-        return (obj["email_address"] as? String) ?? (obj["email"] as? String)
+        let nested = obj["account"] as? [String: Any]
+        return (obj["email_address"] as? String)
+            ?? (obj["email"] as? String)
+            ?? (nested?["email_address"] as? String)
+            ?? (nested?["email"] as? String)
     }
 
     private func get(_ url: String, _ key: String) async throws -> Data {

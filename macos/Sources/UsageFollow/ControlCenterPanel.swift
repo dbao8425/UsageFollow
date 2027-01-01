@@ -46,6 +46,7 @@ final class ControlCenterPanelController: NSObject {
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = false
+            p.appearance = NSAppearance(named: .darkAqua)
             p.level = .statusBar
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             p.isMovableByWindowBackground = false
@@ -687,7 +688,7 @@ private final class SoftBackdropView: NSVisualEffectView {
         blur.setValue(Self.blurRadius, forKey: "inputRadius")
         blur.setValue(blurMask, forKey: "inputMaskImage")
         blur.setValue(true, forKey: "inputNormalizeEdges")
-        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1413,7 +1414,7 @@ struct ControlCenterRootView: View {
 
     /// Laid out like the Display / Sound modules: small title on top, then icon + content + round buttons.
     private var topAppInfoContent: some View {
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.3"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.4"
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text("Usage Follow")
@@ -1650,13 +1651,28 @@ struct ControlCenterRootView: View {
         case .claude:
             let p5 = claudeService.maxFiveHourPercent
             let p7 = claudeService.accounts.filter(\.enabled).compactMap { $0.usage?.seven_day?.percent }.max()
-            let sub: String = {
-                if let p5, let p7 { return "5h \(Int(p5.rounded()))% · 1w \(Int(p7.rounded()))%" }
-                if let p5 { return "5h \(Int(p5.rounded()))%" }
-                if let p7 { return "1w \(Int(p7.rounded()))%" }
-                return claudeService.hasAnyAccount ? "Đang đồng bộ" : "Chưa đăng nhập"
-            }()
-            return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
+            if p5 != nil || p7 != nil {
+                let sub: String = {
+                    if let p5, let p7 { return "5h \(Int(p5.rounded()))% · 1w \(Int(p7.rounded()))%" }
+                    if let p5 { return "5h \(Int(p5.rounded()))%" }
+                    return "1w \(Int((p7 ?? 0).rounded()))%"
+                }()
+                return (p5, p7, sub, (p5 ?? 0) >= 80 || (p7 ?? 0) >= 80)
+            }
+            let enabled = claudeService.accounts.filter(\.enabled)
+            if enabled.contains(where: { $0.usage != nil }) {
+                let turns5h = enabled.map(\.turnsLast5h).reduce(0, +)
+                let est = min(79.0, Double(turns5h) * 4.0)
+                let planLabel = enabled.compactMap(\.plan).first ?? "Free"
+                let sub = turns5h > 0
+                    ? "~\(Int(est.rounded()))% · \(turns5h) lượt/5h"
+                    : "Gói \(planLabel) · 0 lượt/5h"
+                return (est, nil, sub, false)
+            }
+            if claudeService.anyError != nil {
+                return (nil, nil, "Lỗi kết nối", false)
+            }
+            return (nil, nil, claudeService.hasAnyAccount ? "Đang đồng bộ" : "Chưa đăng nhập", false)
 
         case .antigravity:
             let groups = agyGroupQuotas
@@ -2186,9 +2202,37 @@ struct ControlCenterRootView: View {
 
     // MARK: - Apple HIG Quota Components (Visual Hierarchy + Gestalt Grouping + Clean Signal)
 
-    /// "Project · where · when"
-    private static func eventFootnote(_ ev: UsageEvent) -> String {
-        [ev.project ?? "", ev.surface, ev.timeDisplay].filter { !$0.isEmpty }.joined(separator: " · ")
+    /// Extracts a concise account identifier (preferring email) when meaningful.
+    private static func shortAccountTag(_ ev: UsageEvent) -> String? {
+        let label = ev.accountLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = label.firstIndex(of: "("), let close = label.lastIndex(of: ")"), open < close {
+            let inner = String(label[label.index(after: open)..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.contains("@") { return inner }
+        }
+        if label.contains("@") { return label }
+        if ev.accountId.contains("@") {
+            let afterColon = ev.accountId.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ev.accountId
+            if afterColon.contains("@") { return afterColon }
+        }
+        if label.isEmpty || label.caseInsensitiveCompare(ev.provider) == .orderedSame
+            || label.caseInsensitiveCompare("\(ev.provider) Web") == .orderedSame {
+            return nil
+        }
+        return label
+    }
+
+    /// "Account · Project · where · when"
+    private static func eventFootnote(_ ev: UsageEvent, includeAccount: Bool = true) -> String {
+        var parts: [String] = []
+        if includeAccount, let acct = shortAccountTag(ev) {
+            parts.append(acct)
+        }
+        if let proj = ev.project, !proj.isEmpty { parts.append(proj) }
+        if !ev.surface.isEmpty && parts.last?.caseInsensitiveCompare(ev.surface) != .orderedSame {
+            parts.append(ev.surface)
+        }
+        if !ev.timeDisplay.isEmpty { parts.append(ev.timeDisplay) }
+        return parts.joined(separator: " · ")
     }
 
     private static func withPlan(_ name: String, _ plan: String?) -> String {
@@ -2302,13 +2346,13 @@ struct ControlCenterRootView: View {
             if claudeService.accounts.count > 1 {
                 Picker("Tài khoản", selection: $selectedClaudeAccountId) {
                     ForEach(claudeService.accounts) { a in
-                        Text(a.label).tag(a.id)
+                        Text(Self.accountDisplayName(label: a.label, email: a.email, fallbackId: a.orgId ?? a.id, allLabels: claudeService.accounts.map(\.label))).tag(a.id)
                     }
                 }
                 .pickerStyle(.menu)
                 .font(.caption)
                 .onAppear {
-                    if selectedClaudeAccountId.isEmpty {
+                    if selectedClaudeAccountId.isEmpty || !claudeService.accounts.contains(where: { $0.id == selectedClaudeAccountId }) {
                         selectedClaudeAccountId = claudeService.accounts.first?.id ?? ""
                     }
                 }
@@ -2332,6 +2376,16 @@ struct ControlCenterRootView: View {
                                 percent: sd.percent,
                                 isLongWindow: true,
                                 subtitle: Self.formatResetDate(sd.resetDate)
+                            )
+                        }
+                        if u.five_hour == nil && u.seven_day == nil {
+                            let est = min(79.0, Double(acct.turnsLast5h) * 4.0)
+                            cleanQuotaRow(
+                                id,
+                                title: "Ước tính 5 giờ (~\(acct.turnsLast5h) lượt)",
+                                percent: est,
+                                isLongWindow: false,
+                                subtitle: "Gói \(acct.plan ?? "Free") không công bố % · ước tính ~4%/lượt"
                             )
                         }
                     }
@@ -2391,13 +2445,13 @@ struct ControlCenterRootView: View {
             if geminiService.accounts.count > 1 {
                 Picker("Tài khoản", selection: $selectedGeminiAccountId) {
                     ForEach(geminiService.accounts) { a in
-                        Text(a.label).tag(a.id)
+                        Text(Self.accountDisplayName(label: a.label, email: a.email, fallbackId: a.id, allLabels: geminiService.accounts.map(\.label))).tag(a.id)
                     }
                 }
                 .pickerStyle(.menu)
                 .font(.caption)
                 .onAppear {
-                    if selectedGeminiAccountId.isEmpty {
+                    if selectedGeminiAccountId.isEmpty || !geminiService.accounts.contains(where: { $0.id == selectedGeminiAccountId }) {
                         selectedGeminiAccountId = geminiService.accounts.first?.id ?? ""
                     }
                 }
@@ -2560,15 +2614,17 @@ struct ControlCenterRootView: View {
         }
     }
 
-    private func deduplicatedRecentEvents(for provider: String, limit: Int) -> [UsageEvent] {
+    private func deduplicatedRecentEvents(for provider: String, accountId: String? = nil, limit: Int) -> [UsageEvent] {
         var result: [UsageEvent] = []
         for ev in db.events where ev.provider == provider {
+            if let accountId, !accountId.isEmpty, ev.accountId != accountId { continue }
             if let last = result.last {
                 let sameTitle = (last.conversationTitle ?? "") == (ev.conversationTitle ?? "")
                 let samePrompt = (last.promptContent ?? "") == (ev.promptContent ?? "")
+                let sameAcct = last.accountId == ev.accountId
                 let d1 = parseEventDate(last.timestamp)?.timeIntervalSince1970 ?? 0
                 let d2 = parseEventDate(ev.timestamp)?.timeIntervalSince1970 ?? 0
-                if sameTitle && samePrompt && abs(d1 - d2) <= 5.0 {
+                if sameAcct && sameTitle && samePrompt && abs(d1 - d2) <= 5.0 {
                     // Collapse paired 5h + 1w records from the same prompt turn
                     continue
                 }
@@ -2581,7 +2637,17 @@ struct ControlCenterRootView: View {
 
     private func recentFivePromptsSection(for id: ControlCenterTileId) -> some View {
         let prov = id.providerName ?? ""
-        let recent = deduplicatedRecentEvents(for: prov, limit: 5)
+        let scopedAccountId: String? = {
+            switch id {
+            case .claude where claudeService.accounts.count > 1:
+                return selectedClaudeAccountId.isEmpty ? claudeService.accounts.first?.id : selectedClaudeAccountId
+            case .gemini where geminiService.accounts.count > 1:
+                return selectedGeminiAccountId.isEmpty ? geminiService.accounts.first?.id : selectedGeminiAccountId
+            default:
+                return nil
+            }
+        }()
+        let recent = deduplicatedRecentEvents(for: prov, accountId: scopedAccountId, limit: 5)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text("5 prompt gần nhất")
@@ -2635,40 +2701,156 @@ struct ControlCenterRootView: View {
         }
     }
 
+    private static func accountDisplayName(label: String, email: String?, fallbackId: String, allLabels: [String]) -> String {
+        let isDup = allLabels.filter { $0 == label }.count > 1
+        if let email, !email.isEmpty, !label.contains(email) {
+            return "\(label) (\(email))"
+        }
+        if isDup {
+            return "\(label) (\(String(fallbackId.prefix(8))))"
+        }
+        return label
+    }
+
+    @ViewBuilder
+    private func managedAccountRow(
+        title: String,
+        subtitle: String?,
+        enabled: Bool,
+        onToggle: @escaping (Bool) -> Void,
+        onDelete: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(ControlCenterInk.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Toggle("", isOn: Binding(get: { enabled }, set: onToggle))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.red.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+            .help("Xoá tài khoản này")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(ControlCenterInk.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     @ViewBuilder
     private func toolLoginFooter(for id: ControlCenterTileId) -> some View {
         switch id {
         case .claude:
-            HStack(spacing: 8) {
-                Button("Đăng nhập Claude") {
-                    onLogin()
+            VStack(alignment: .leading, spacing: 8) {
+                if !claudeService.accounts.isEmpty {
+                    Text("Quản lý tài khoản (\(claudeService.accounts.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ControlCenterInk.secondary)
+                    VStack(spacing: 5) {
+                        ForEach(claudeService.accounts) { acct in
+                            let sub = [acct.email, acct.plan, acct.orgId.map { "org \(String($0.prefix(8)))" }]
+                                .compactMap { $0?.isEmpty == false ? $0 : nil }
+                                .joined(separator: " · ")
+                            managedAccountRow(
+                                title: acct.label,
+                                subtitle: sub.isEmpty ? acct.id : sub,
+                                enabled: acct.enabled,
+                                onToggle: { claudeService.toggleAccount(id: acct.id, enabled: $0) },
+                                onDelete: {
+                                    claudeService.removeAccount(id: acct.id)
+                                    if selectedClaudeAccountId == acct.id {
+                                        selectedClaudeAccountId = claudeService.accounts.first?.id ?? ""
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
-                .nativeGlassButton(prominent: true)
-                .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("Đăng nhập Claude") {
+                        onLogin()
+                    }
+                    .nativeGlassButton(prominent: true)
+                    .controlSize(.small)
 
-                Button("Import Desktop") {
-                    claudeService.importFromClaudeDesktop()
+                    Button("Import Desktop") {
+                        claudeService.importFromClaudeDesktop()
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
                 }
-                .nativeGlassButton()
-                .controlSize(.small)
             }
 
         case .antigravity:
-            HStack(spacing: 8) {
-                Button("Đăng nhập Google") {
-                    agyService.loginWithGoogle()
+            VStack(alignment: .leading, spacing: 8) {
+                if !agyService.savedAccounts.isEmpty {
+                    Text("Quản lý tài khoản (\(agyService.savedAccounts.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ControlCenterInk.secondary)
+                    VStack(spacing: 5) {
+                        ForEach(agyService.savedAccounts) { acct in
+                            managedAccountRow(
+                                title: acct.label,
+                                subtitle: acct.email ?? acct.id,
+                                enabled: acct.enabled,
+                                onToggle: { agyService.toggleAccount(id: acct.id, enabled: $0) },
+                                onDelete: { agyService.removeAccount(id: acct.id) }
+                            )
+                        }
+                    }
                 }
-                .nativeGlassButton(prominent: true)
-                .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("Đăng nhập Google") {
+                        agyService.loginWithGoogle()
+                    }
+                    .nativeGlassButton(prominent: true)
+                    .controlSize(.small)
+                }
             }
 
         case .gemini:
-            HStack(spacing: 8) {
-                Button("Mở thư mục Extension") {
-                    updaterService.openExtensionFolder()
+            VStack(alignment: .leading, spacing: 8) {
+                if !geminiService.accounts.isEmpty {
+                    Text("Quản lý tài khoản (\(geminiService.accounts.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ControlCenterInk.secondary)
+                    VStack(spacing: 5) {
+                        ForEach(geminiService.accounts) { acct in
+                            managedAccountRow(
+                                title: acct.label,
+                                subtitle: [acct.email, acct.plan].compactMap { $0 }.joined(separator: " · "),
+                                enabled: acct.enabled,
+                                onToggle: { geminiService.toggleAccount(id: acct.id, enabled: $0) },
+                                onDelete: {
+                                    geminiService.removeAccount(id: acct.id)
+                                    if selectedGeminiAccountId == acct.id {
+                                        selectedGeminiAccountId = geminiService.accounts.first?.id ?? ""
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
-                .nativeGlassButton()
-                .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("Mở thư mục Extension") {
+                        updaterService.openExtensionFolder()
+                    }
+                    .nativeGlassButton()
+                    .controlSize(.small)
+                }
             }
 
         case .aiStudio:

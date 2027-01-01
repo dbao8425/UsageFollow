@@ -251,6 +251,8 @@
     });
   }
 
-  setInterval(scrapeRateLimitsIfApplicable, 5000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") scrapeRateLimitsIfApplicable();
+  }, 30_000);
   setTimeout(scrapeRateLimitsIfApplicable, 2000);
 })();

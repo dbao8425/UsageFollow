@@ -4,7 +4,7 @@ const INGEST_URL = "http://127.0.0.1:47821/api/ingest";
 const CONVERSATION_URL = "http://127.0.0.1:47821/api/conversation";
 const HEALTH_URL = "http://127.0.0.1:47821/api/health";
 const HEARTBEAT_ALARM = "uf_gemini_sync_heartbeat";
-const REAL_USAGE_SYNC_INTERVAL_MS = 5 * 60_000;
+const REAL_USAGE_SYNC_INTERVAL_MS = 15 * 60_000;
 const AUTO_RELOAD_COOLDOWN_MS = 5 * 60_000;
 
 let opQueue = Promise.resolve();
@@ -283,8 +283,8 @@ async function triggerGeminiUsageSync(force = false, hint = {}) {
     const target = await resolveGeminiUsageTarget(hint);
     // 1) hidden iframe inside an already-open Gemini tab
     let res = await tryHiddenIframeInGeminiTab(target);
-    // 2) invisible offscreen document (no tab/window is ever created)
-    if (!res.ok) res = await tryOffscreenUsage(target);
+    // 2) invisible offscreen document only on explicit/prompt-triggered sync (avoid spawning Angular renderer when idle)
+    if (!res.ok && force) res = await tryOffscreenUsage(target);
     await recordSyncResult(res);
     return res;
   } finally {
@@ -312,7 +312,7 @@ async function ensureDefaults() {
 
 function ensureAlarm() {
   try {
-    chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+    chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 5 });
   } catch (_) {}
 }
 
@@ -603,6 +603,9 @@ async function handleRealUsageEvent(rawPayload) {
     entry.limitHitMessage = null;
   }
 
+  const resolvedPlan = rawPayload.plan_name || entry.planName || storedMeta.plan_name || null;
+  if (resolvedPlan) entry.planName = resolvedPlan;
+
   accountUsage[accountKey] = entry;
   const stats = UFUsageMath.computeWindowStats(entry, now);
 
@@ -611,7 +614,8 @@ async function handleRealUsageEvent(rawPayload) {
     ...storedMeta,
     account_email: resolvedEmail,
     account_label: resolvedEmail ? `Google One (${resolvedEmail})` : "Gemini Web (Google One)",
-    surface: rawPayload.surface || storedMeta.surface || "Web (Gemini)"
+    surface: rawPayload.surface || storedMeta.surface || "Web (Gemini)",
+    plan_name: resolvedPlan || storedMeta.plan_name || null
   };
 
   await chrome.storage.local.set({
@@ -631,7 +635,7 @@ async function handleRealUsageEvent(rawPayload) {
   if (!stats.is_limit_active) ingestPayload.five_hour_percent = p5;
   ingestPayload.seven_day_percent = p7;
   ingestPayload.limits_complete = complete;
-  ingestPayload.plan_name = rawPayload.plan_name || null;
+  ingestPayload.plan_name = resolvedPlan;
   const res = await postIngest(ingestPayload, false);
   return { ...res, stats, accountKey };
 }
@@ -693,6 +697,7 @@ async function handlePromptEvent(rawPayload) {
 
   const ingestPayload = buildIngestPayload(meta, stats);
   ingestPayload.project_name = rawPayload.project_name || null;
+  ingestPayload.plan_name = rawPayload.plan_name || entry.planName || null;
   const res = await postIngest(ingestPayload, true);
   return { ...res, stats, accountKey };
 }
@@ -841,7 +846,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       email: msg.accountEmail ?? null,
       accountKey: msg.accountKey ?? null
     };
-    enqueue(() => triggerGeminiUsageSync(Boolean(msg.force), hint))
+    enqueue(async () => {
+      if (msg.planName) {
+        const st = await chrome.storage.local.get(["accountUsage", "lastAccountMeta"]);
+        const au = st.accountUsage && typeof st.accountUsage === "object" ? { ...st.accountUsage } : {};
+        const key = UFUsageMath.normalizeAccountKey(hint.email || hint.accountKey);
+        const cur = au[key] && typeof au[key] === "object" ? { ...au[key] } : {};
+        cur.planName = String(msg.planName);
+        if (hint.email) cur.email = hint.email;
+        au[key] = cur;
+        const meta = st.lastAccountMeta && typeof st.lastAccountMeta === "object" ? { ...st.lastAccountMeta } : {};
+        meta.plan_name = String(msg.planName);
+        await chrome.storage.local.set({ accountUsage: au, lastAccountMeta: meta });
+      }
+      return triggerGeminiUsageSync(Boolean(msg.force), hint);
+    })
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

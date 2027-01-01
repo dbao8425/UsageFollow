@@ -34,12 +34,20 @@ final class LoginWindowController: NSObject, WKNavigationDelegate, WKUIDelegate 
             w.center()
             window = w
         }
-        webView.load(URLRequest(url: URL(string: "https://claude.ai/login")!))
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.checkCookie() }
+        // Clear any leftover sessionKey from an earlier login so adding another account starts fresh.
+        let store = webView.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        store.removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.webView.load(URLRequest(url: URL(string: "https://claude.ai/login")!))
+                NSApp.activate(ignoringOtherApps: true)
+                self.window?.makeKeyAndOrderFront(nil)
+                self.timer?.invalidate()
+                self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.checkCookie() }
+                }
+            }
         }
     }
 

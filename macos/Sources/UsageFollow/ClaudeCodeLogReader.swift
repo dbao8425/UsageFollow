@@ -201,6 +201,44 @@ enum ClaudeCodeLogReader {
         return 0
     }
 
+    private struct CachedLogFile {
+        let mtime: Date
+        let fileSize: Int64
+        let titles: [String: String]
+        let turns: [String: DedupedTurn]
+    }
+
+    private static let cacheLock = NSLock()
+    private static var fileCache: [String: CachedLogFile] = [:]
+
+    private static func cachedTitle(for sessionId: String) -> String? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        for entry in fileCache.values {
+            if let title = entry.titles[sessionId] { return title }
+        }
+        return nil
+    }
+
+    /// Reads at most the last `maxBytes` of a file, dropping a partial leading line when truncated.
+    private static func readTailText(url: URL, maxBytes: Int) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        let truncated = fileSize > UInt64(maxBytes)
+        if truncated {
+            try? fh.seek(toOffset: fileSize - UInt64(maxBytes))
+        } else {
+            try? fh.seek(toOffset: 0)
+        }
+        guard let data = try? fh.readToEnd(), !data.isEmpty else { return nil }
+        var text = String(decoding: data, as: UTF8.self)
+        if truncated, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        return text
+    }
+
     static func readLocalSummary() -> ClaudeCodeLogSummary {
         let fm = FileManager.default
         let root = fm.homeDirectoryForCurrentUser
@@ -216,103 +254,148 @@ enum ClaudeCodeLogReader {
         let cutoff7d = now.addingTimeInterval(-7 * 24 * 3600)
         let cutoff5h = now.addingTimeInterval(-5 * 3600)
 
-        var jsonlFiles: [URL] = []
+        var jsonlFiles: [(url: URL, mtime: Date, fileSize: Int64)] = []
         if let enumerator = fm.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) {
             for case let url as URL in enumerator {
                 guard url.pathExtension.lowercased() == "jsonl" else { continue }
-                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                if let mtime = vals?.contentModificationDate, mtime < cutoffFile {
+                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let mtime = vals?.contentModificationDate ?? .distantPast
+                if mtime < cutoffFile {
                     continue
                 }
-                jsonlFiles.append(url)
+                let size = Int64(vals?.fileSize ?? 0)
+                jsonlFiles.append((url, mtime, size))
             }
         }
 
         guard !jsonlFiles.isEmpty else { return .empty }
 
+        let activePaths = Set(jsonlFiles.map { $0.url.path })
         var titlesBySession: [String: String] = [:]
         var turnsByMsgId: [String: DedupedTurn] = [:]
 
-        for url in jsonlFiles {
-            guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            let fallbackSession = url.deletingPathExtension().lastPathComponent
+        for item in jsonlFiles {
+            let path = item.url.path
+            cacheLock.lock()
+            let cached = fileCache[path]
+            cacheLock.unlock()
 
-            content.enumerateLines { line, _ in
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.hasPrefix("{"),
-                      let data = trimmed.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else { return }
-
-                let recType = obj["type"] as? String ?? ""
-                let sidRaw = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let sessionId = (sidRaw?.isEmpty == false) ? sidRaw! : fallbackSession
-
-                if recType == "custom-title" {
-                    if let title = (obj["customTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !title.isEmpty {
-                        titlesBySession[sessionId] = title
+            if let cached, cached.mtime == item.mtime, cached.fileSize == item.fileSize {
+                for (sid, t) in cached.titles { titlesBySession[sid] = t }
+                for (msgId, turn) in cached.turns where turn.timestamp >= cutoff7d {
+                    if let existing = turnsByMsgId[msgId] {
+                        if turn.outputTokens > existing.outputTokens
+                            || (turn.outputTokens == existing.outputTokens && turn.timestamp >= existing.timestamp) {
+                            turnsByMsgId[msgId] = turn
+                        }
+                    } else {
+                        turnsByMsgId[msgId] = turn
                     }
-                    return
                 }
+                continue
+            }
 
-                guard recType == "assistant",
-                      let msg = obj["message"] as? [String: Any],
-                      let usage = msg["usage"] as? [String: Any],
-                      let tsStr = obj["timestamp"] as? String,
-                      let ts = parseISO8601(tsStr),
-                      ts >= cutoff7d
-                else { return }
+            var fileTitles: [String: String] = [:]
+            var fileTurns: [String: DedupedTurn] = [:]
+            let fallbackSession = item.url.deletingPathExtension().lastPathComponent
 
-                let inputTok = int64Val(usage["input_tokens"])
-                let outputTok = int64Val(usage["output_tokens"])
-                let cacheReadTok = int64Val(usage["cache_read_input_tokens"])
-                let cacheCreateTok = int64Val(usage["cache_creation_input_tokens"])
-                let outDetails = usage["output_tokens_details"] as? [String: Any]
-                let thinkingTok = int64Val(outDetails?["thinking_tokens"] ?? usage["thinking_tokens"])
+            autoreleasepool {
+                guard let content = try? String(contentsOf: item.url, encoding: .utf8) else { return }
+                content.enumerateLines { line, _ in
+                    // Fast pre-filter: skip bulky user/tool_result lines without invoking JSONSerialization.
+                    guard line.contains("\"assistant\"") || line.contains("\"custom-title\"") else { return }
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("{"),
+                          let data = trimmed.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    else { return }
 
-                if inputTok == 0 && outputTok == 0 && cacheReadTok == 0 && cacheCreateTok == 0 {
-                    return
+                    let recType = obj["type"] as? String ?? ""
+                    let sidRaw = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sessionId = (sidRaw?.isEmpty == false) ? sidRaw! : fallbackSession
+
+                    if recType == "custom-title" {
+                        if let title = (obj["customTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !title.isEmpty {
+                            fileTitles[sessionId] = title
+                        }
+                        return
+                    }
+
+                    guard recType == "assistant",
+                          let msg = obj["message"] as? [String: Any],
+                          let usage = msg["usage"] as? [String: Any],
+                          let tsStr = obj["timestamp"] as? String,
+                          let ts = parseISO8601(tsStr),
+                          ts >= cutoffFile
+                    else { return }
+
+                    let inputTok = int64Val(usage["input_tokens"])
+                    let outputTok = int64Val(usage["output_tokens"])
+                    let cacheReadTok = int64Val(usage["cache_read_input_tokens"])
+                    let cacheCreateTok = int64Val(usage["cache_creation_input_tokens"])
+                    let outDetails = usage["output_tokens_details"] as? [String: Any]
+                    let thinkingTok = int64Val(outDetails?["thinking_tokens"] ?? usage["thinking_tokens"])
+
+                    if inputTok == 0 && outputTok == 0 && cacheReadTok == 0 && cacheCreateTok == 0 {
+                        return
+                    }
+
+                    let rawModel = (msg["model"] as? String) ?? "Claude Code"
+                    let model = formatClaudeModel(rawModel)
+                    let outCfg = msg["output_config"] as? [String: Any]
+                    let thinkMeta = obj["thinkingMetadata"] as? [String: Any]
+                    let rawEffort = (obj["perTurnEffort"] as? String)
+                        ?? (obj["effort"] as? String)
+                        ?? (obj["effortLevel"] as? String)
+                        ?? (thinkMeta?["level"] as? String)
+                        ?? (outCfg?["effort"] as? String)
+                    let msgBlocks = msg["content"] as? [[String: Any]] ?? []
+                    let hasThinking = msgBlocks.contains { ($0["type"] as? String) == "thinking" }
+                    let effort = extractEffort(rawField: rawEffort, modelName: rawModel, hasThinkingBlock: hasThinking)
+
+                    let cwd = (obj["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let gitBranch = (obj["gitBranch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    let msgId = (msg["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (obj["uuid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? "\(sessionId):\(tsStr):\(outputTok)"
+
+                    let turn = DedupedTurn(
+                        timestamp: ts,
+                        sessionId: sessionId,
+                        cwd: (cwd?.isEmpty == false) ? cwd : nil,
+                        gitBranch: (gitBranch?.isEmpty == false) ? gitBranch : nil,
+                        model: model,
+                        effort: effort,
+                        inputTokens: inputTok,
+                        outputTokens: outputTok,
+                        thinkingTokens: thinkingTok,
+                        cacheReadTokens: cacheReadTok,
+                        cacheCreationTokens: cacheCreateTok
+                    )
+
+                    if let existing = fileTurns[msgId] {
+                        if turn.outputTokens > existing.outputTokens
+                            || (turn.outputTokens == existing.outputTokens && turn.timestamp >= existing.timestamp) {
+                            fileTurns[msgId] = turn
+                        }
+                    } else {
+                        fileTurns[msgId] = turn
+                    }
                 }
+            }
 
-                let rawModel = (msg["model"] as? String) ?? "Claude Code"
-                let model = formatClaudeModel(rawModel)
-                let outCfg = msg["output_config"] as? [String: Any]
-                let thinkMeta = obj["thinkingMetadata"] as? [String: Any]
-                let rawEffort = (obj["perTurnEffort"] as? String)
-                    ?? (obj["effort"] as? String)
-                    ?? (obj["effortLevel"] as? String)
-                    ?? (thinkMeta?["level"] as? String)
-                    ?? (outCfg?["effort"] as? String)
-                let msgBlocks = msg["content"] as? [[String: Any]] ?? []
-                let hasThinking = msgBlocks.contains { ($0["type"] as? String) == "thinking" }
-                let effort = extractEffort(rawField: rawEffort, modelName: rawModel, hasThinkingBlock: hasThinking)
+            cacheLock.lock()
+            fileCache[path] = CachedLogFile(mtime: item.mtime, fileSize: item.fileSize, titles: fileTitles, turns: fileTurns)
+            cacheLock.unlock()
 
-                let cwd = (obj["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let gitBranch = (obj["gitBranch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let msgId = (msg["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                    ?? (obj["uuid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                    ?? "\(sessionId):\(tsStr):\(outputTok)"
-
-                let turn = DedupedTurn(
-                    timestamp: ts,
-                    sessionId: sessionId,
-                    cwd: (cwd?.isEmpty == false) ? cwd : nil,
-                    gitBranch: (gitBranch?.isEmpty == false) ? gitBranch : nil,
-                    model: model,
-                    effort: effort,
-                    inputTokens: inputTok,
-                    outputTokens: outputTok,
-                    thinkingTokens: thinkingTok,
-                    cacheReadTokens: cacheReadTok,
-                    cacheCreationTokens: cacheCreateTok
-                )
-
+            for (sid, t) in fileTitles { titlesBySession[sid] = t }
+            for (msgId, turn) in fileTurns where turn.timestamp >= cutoff7d {
                 if let existing = turnsByMsgId[msgId] {
                     if turn.outputTokens > existing.outputTokens
                         || (turn.outputTokens == existing.outputTokens && turn.timestamp >= existing.timestamp) {
@@ -323,6 +406,10 @@ enum ClaudeCodeLogReader {
                 }
             }
         }
+
+        cacheLock.lock()
+        fileCache = fileCache.filter { activePaths.contains($0.key) }
+        cacheLock.unlock()
 
         var win5h = TokenWindowStats()
         var win7d = TokenWindowStats()
@@ -552,13 +639,15 @@ enum ClaudeCodeLogReader {
         var bestTurn: ClaudeCodeLatestTurn?
 
         for (url, _) in candidates.prefix(5) {
-            guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            // Read only the tail 2 MB so huge 50-100 MB session logs don't stall CPU or spike RAM.
+            guard let content = readTailText(url: url, maxBytes: 2 * 1024 * 1024) else { continue }
             let fallbackSession = url.deletingPathExtension().lastPathComponent
-            var sessionTitle: String?
+            var sessionTitle: String? = cachedTitle(for: fallbackSession)
             var lastPrompt: String?
             var lastCwd: String?
 
             content.enumerateLines { line, _ in
+                guard line.contains("\"assistant\"") || line.contains("\"user\"") || line.contains("\"custom-title\"") else { return }
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.hasPrefix("{"),
                       let data = trimmed.data(using: .utf8),
@@ -568,6 +657,9 @@ enum ClaudeCodeLogReader {
                 let recType = obj["type"] as? String ?? ""
                 let sidRaw = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let sessionId = (sidRaw?.isEmpty == false) ? sidRaw! : fallbackSession
+                if sessionTitle == nil, let cached = cachedTitle(for: sessionId) {
+                    sessionTitle = cached
+                }
 
                 if let c = (obj["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
                     lastCwd = c

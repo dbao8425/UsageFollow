@@ -459,7 +459,37 @@ final class AntigravityService: ObservableObject {
         }
 
         let rawModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let brainFallback = Self.readLatestBrainMetadata()
+        let needsBrain = rawModel.isEmpty || rawModel == "Antigravity Auto"
+            || (conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || (promptContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        Task { [weak self] in
+            guard let self else { return }
+            let brainFallback = needsBrain
+                ? await Task.detached(priority: .utility) { Self.readLatestBrainMetadata() }.value
+                : nil
+            self.finishIngestHookEvent(
+                rawModel: rawModel,
+                effort: effort,
+                scope: scope,
+                conversationId: conversationId,
+                conversationTitle: conversationTitle,
+                promptContent: promptContent,
+                surface: surface,
+                brainFallback: brainFallback
+            )
+        }
+    }
+
+    private func finishIngestHookEvent(
+        rawModel: String,
+        effort: String?,
+        scope: String?,
+        conversationId: String?,
+        conversationTitle: String?,
+        promptContent: String?,
+        surface: String?,
+        brainFallback: (conversationId: String, title: String?, prompt: String?, model: String?, effort: String?)?
+    ) {
         let parsedIncoming = Self.formatModelAndEffort(rawModel)
         let modelClean: String
         if !rawModel.isEmpty && rawModel != "Antigravity Auto" {
@@ -1916,7 +1946,15 @@ final class AntigravityService: ObservableObject {
         var best: ParsedTranscript?
 
         for cand in candidates.prefix(15) {
-            guard let raw = try? String(contentsOf: cand.transcript, encoding: .utf8) else { continue }
+            // Read only the tail 512 KB since we only inspect the last 250 lines.
+            guard let fh = try? FileHandle(forReadingFrom: cand.transcript) else { continue }
+            let fileSize = (try? fh.seekToEnd()) ?? 0
+            let maxBytes: UInt64 = 512 * 1024
+            if fileSize > maxBytes { try? fh.seek(toOffset: fileSize - maxBytes) } else { try? fh.seek(toOffset: 0) }
+            let tailData = try? fh.readToEnd()
+            try? fh.close()
+            guard let tailData, !tailData.isEmpty else { continue }
+            let raw = String(decoding: tailData, as: UTF8.self)
             let lines = raw.split(separator: "\n")
 
             var latestPrompt: String?

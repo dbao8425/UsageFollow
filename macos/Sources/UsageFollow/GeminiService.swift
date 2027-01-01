@@ -93,7 +93,7 @@ final class GeminiService: ObservableObject {
                 lastModel: prev?.lastModel ?? latest?.model,
                 lastEffort: prev?.lastEffort ?? latest?.effort,
                 limitWarning: limitWarn,
-                plan: prev?.plan
+                plan: prev?.plan ?? db.getSyncState("plan:\(rec.id)")
             )
         }
     }
@@ -309,7 +309,10 @@ final class GeminiService: ObservableObject {
             if let sevenDayPercent { acct.sevenDayPercent = min(max(sevenDayPercent, 0.0), 100.0) }
             else if limitsComplete { acct.sevenDayPercent = nil }
             if !sdReset.isEmpty { acct.sevenDayResetText = sdReset }
-            if let plan, !plan.isEmpty { acct.plan = plan }
+            if let plan, !plan.isEmpty {
+                acct.plan = plan
+                self.db.setSyncState("plan:\(accountId)", plan)
+            }
             acct.promptCount5h = count5hAfter
             acct.promptCount7d = count7dAfter
             acct.promptCount24h = count24hAfter

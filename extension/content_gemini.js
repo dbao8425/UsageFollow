@@ -90,11 +90,15 @@
     };
   }
 
-  // Label under the account name in the sidebar. The page text also names plans in its upgrade offers.
+  // Label directly under the account name in the bottom-left sidebar (e.g. "Plus", "Pro", "Ultra").
+  // Never read badges inside <main> or next to "Hạn mức sử dụng": Google shows a "PRO" pill there even for Plus plans.
   function planName() {
-    const label = document.querySelector(".mavatar-tier-label");
-    const name = label ? (label.textContent || "").replace(/\s+/g, " ").trim() : "";
-    return name && name.length <= 24 ? name : null;
+    const direct = document.querySelector(".mavatar-tier-label");
+    if (direct) {
+      const t = (direct.textContent || "").replace(/\s+/g, " ").trim();
+      if (t && t.length <= 24) return t;
+    }
+    return null;
   }
 
   function extractAuthUserIndex() {
@@ -110,6 +114,17 @@
     let lastUsageSig = "";
     let attempts = 0;
     const openedAt = Date.now();
+
+    const stopScraping = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (obs) {
+        obs.disconnect();
+        obs = null;
+      }
+    };
 
     const tryScrapeAndSend = () => {
       attempts++;
@@ -138,17 +153,20 @@
             } catch (_) {}
           }
         }
+        if (scraped.limits_complete && (!isTopWindow || location.search.includes("uf_bg=1"))) {
+          stopScraping();
+        }
         return true;
       }
       return false;
     };
 
-    const pollTimer = setInterval(() => {
+    let pollTimer = setInterval(() => {
       tryScrapeAndSend();
-      if (attempts >= 35) clearInterval(pollTimer);
-    }, 400);
+      if (attempts >= 30) stopScraping();
+    }, 500);
 
-    const obs = new MutationObserver(() => {
+    let obs = new MutationObserver(() => {
       tryScrapeAndSend();
     });
     if (document.body) {
@@ -177,7 +195,10 @@
       hiddenIframeTimer = null;
     }
     const existing = document.getElementById(HIDDEN_IFRAME_ID);
-    if (existing) existing.remove();
+    if (existing) {
+      try { existing.src = "about:blank"; } catch (_) {}
+      existing.remove();
+    }
   }
 
   function runHiddenUsageIframeSync(authUserIndex = null) {
@@ -236,7 +257,8 @@
         type: "GEMINI_TRIGGER_USAGE_SYNC",
         force,
         authUserIndex: extractAuthUserIndex(),
-        accountEmail: extractGoogleEmail()
+        accountEmail: extractGoogleEmail(),
+        planName: planName()
       });
     } catch (_) {}
   }
@@ -605,12 +627,16 @@
     sendHeartbeat();
     triggerBackgroundUsageSync(false);
   }, 2000);
-  setInterval(sendHeartbeat, 30_000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      sendHeartbeat();
+    }
+  }, 180_000);
   setInterval(() => {
     if (document.visibilityState === "visible") {
       triggerBackgroundUsageSync(false);
     }
-  }, 5 * 60_000);
+  }, 15 * 60_000);
 
   // =========================================================================
   // Draggable Floating Mini-Overlay Widget (Shadow DOM)
@@ -1141,10 +1167,10 @@
   });
 
   setInterval(() => {
-    if (overlayState.showOverlay && !isDragging) {
+    if (document.visibilityState === "visible" && overlayState.showOverlay && !isDragging) {
       renderOverlay();
     }
-  }, 2000);
+  }, 30_000);
 
   initOverlay();
 })();
